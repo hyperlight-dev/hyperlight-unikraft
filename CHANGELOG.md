@@ -4,18 +4,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- Code coverage (#123): `coverage.yml` measures how much of the library and `hluk` the Rust tests cover, weekly on `main`, running them as tier 1's Linux test job does; `hluk` is measured where the integration tests run it as a program too. The run's page has the summary, per file, and its artifacts an HTML report, per line, and an LCOV file. `ci-report.yml` reports a failed run as it does a failed CI run on `main`. Locally, `just coverage-run` runs the tests instrumented, and `just coverage`, `just coverage-html` or `just coverage-lcov` reports on them (see [`docs/ci.md`](docs/ci.md)).
+- Fuzzing of the host functions a guest calls (#51): three cargo-fuzz targets in `fuzz/` call the `fs_*` and `net_*` host functions as Hyperlight does, with what native code in a guest can send them, calls of the wrong shape included, and read DNS queries and answers as the network policy does. They check that every reply is well formed, with a Linux errno for a failure; that a read-only mount refuses every write, and nothing outside a mount can be read or changed through it; that no connection or datagram leaves under a policy that allows none, and an answer teaches the policy an address only from its resolver; and that a run leaves no file descriptor open. `fuzz.yml` runs each for an hour weekly on `main`, and for five minutes on a pull request that changes them or the code they fuzz; `ci-report.yml` reports a failed weekly run, and the input that failed is kept for the next. Locally, `just fuzz <target>` (see [`fuzz/README.md`](fuzz/README.md)). The library's `fuzzing` feature adds the module the targets use, which is not a stable API.
+- Async host functions through `SandboxBuilder::async_host_function`, with
+  `run_async`, `call_async`, `join_async` and `step_async` driving a bounded
+  `FuturesUnordered` engine. Only the calling guest thread parks; replies are
+  batched. Scheduler timers and Tokio socket readiness share the same engine.
+  Existing synchronous driving methods remain as migration adapters.
+- Pending-call snapshots, including resized and saved snapshots. Capture leaves
+  original work unchanged; restore interrupts unfinished and undelivered calls
+  with `EINTR`, without serializing futures, replaying handlers or undoing effects.
+
 ### Changed
 
 - Hyperlight host and common dependencies now track upstream `main` through Git.
   The kernel and runtime drivers use Postcard calls, replies and logs with the
   16-byte transport header. Rebuild runtime images with the updated drivers;
   FlatBuffer-based images are incompatible. Both embedded kernels and the native
-  test fixture are rebuilt, and snapshot contract 9 requires fresh snapshots.
-
-### Added
-
-- Code coverage (#123): `coverage.yml` measures how much of the library and `hluk` the Rust tests cover, weekly on `main`, running them as tier 1's Linux test job does; `hluk` is measured where the integration tests run it as a program too. The run's page has the summary, per file, and its artifacts an HTML report, per line, and an LCOV file. `ci-report.yml` reports a failed run as it does a failed CI run on `main`. Locally, `just coverage-run` runs the tests instrumented, and `just coverage`, `just coverage-html` or `just coverage-lcov` reports on them (see [`docs/ci.md`](docs/ci.md)).
-- Fuzzing of the host functions a guest calls (#51): three cargo-fuzz targets in `fuzz/` call the `fs_*` and `net_*` host functions as Hyperlight does, with what native code in a guest can send them, calls of the wrong shape included, and read DNS queries and answers as the network policy does. They check that every reply is well formed, with a Linux errno for a failure; that a read-only mount refuses every write, and nothing outside a mount can be read or changed through it; that no connection or datagram leaves under a policy that allows none, and an answer teaches the policy an address only from its resolver; and that a run leaves no file descriptor open. `fuzz.yml` runs each for an hour weekly on `main`, and for five minutes on a pull request that changes them or the code they fuzz; `ci-report.yml` reports a failed weekly run, and the input that failed is kept for the next. Locally, `just fuzz <target>` (see [`fuzz/README.md`](fuzz/README.md)). The library's `fuzzing` feature adds the module the targets use, which is not a stable API.
+  test fixture are rebuilt, and snapshot contract 11 requires fresh snapshots.
+- Socket descriptors, metadata, readiness interests and runtime-aware Tokio
+  registrations have one owner per guest fd. TCP/UDP transfers use Tokio with
+  immediate syscall fallback; POSIX setup, options and errno translation remain.
+- Async driving requires Tokio's time and I/O drivers. Dropping an unfinished
+  driving future poisons the sandbox until restore. Boot, submission, snapshots
+  and restore remain synchronous. Updated kernels and snapshot contract 11
+  require fresh snapshots.
 
 - `SandboxBuilder::redirect_listeners(ip)` binds the guest's TCP listeners at `ip`, on ports the host picks, whatever address and port the guest asks for (#255), and `AppSandbox::listen_addr(port)` says where the host listens for the guest's `port` (with or without a redirect). A guest that binds `0.0.0.0` is reachable at `ip` only, a restore binds its listeners again on new ports, so every sandbox restored from one snapshot listens on a port of its own and a port another process holds by then no longer leaves the listener dead, and the guest still sees the address it bound through `getsockname()`, for the listener and the connections it accepts. A stream socket bound to a port of the guest's choosing is bound on the host at its `listen` (at `ip`) or its `connect` (where the guest asked, for a client choosing its source port), and two may not share a guest port; one bound to port 0 is bound at `ip` at once and known by the port it is given, which a restore does not keep. Datagram sockets are bound where the guest asks. See [`docs/net.md`](docs/net.md#listen-redirect).
 

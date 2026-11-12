@@ -1,6 +1,6 @@
 # Kernel
 
-The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft`'s `plat-hyperlight-v2` branch, whose `plat/hyperlight` carries the cooperative step model (`step.c`, `/dev/hlcall`) that lets the host drive long-running guests and snapshot them mid-run. There is one binary per architecture:
+The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft`'s `plat-hyperlight-v2` branch. Its `plat/hyperlight` carries the cooperative step model (`step.c`, `/dev/hlcall`) and async host-call protocol that let the host drive long-running guests and snapshot them mid-run. There is one binary per architecture:
 
 | Binary | Hosts |
 |--------|-------|
