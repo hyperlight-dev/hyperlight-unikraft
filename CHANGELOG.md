@@ -9,10 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Code coverage (#123): `coverage.yml` measures how much of the library and `hluk` the Rust tests cover, weekly on `main`, running them as tier 1's Linux test job does; `hluk` is measured where the integration tests run it as a program too. The run's page has the summary, per file, and its artifacts an HTML report, per line, and an LCOV file. `ci-report.yml` reports a failed run as it does a failed CI run on `main`. Locally, `just coverage-run` runs the tests instrumented, and `just coverage`, `just coverage-html` or `just coverage-lcov` reports on them (see [`docs/ci.md`](docs/ci.md)).
 - Fuzzing of the host functions a guest calls (#51): three cargo-fuzz targets in `fuzz/` call the `fs_*` and `net_*` host functions as Hyperlight does, with what native code in a guest can send them, calls of the wrong shape included, and read DNS queries and answers as the network policy does. They check that every reply is well formed, with a Linux errno for a failure; that a read-only mount refuses every write, and nothing outside a mount can be read or changed through it; that no connection or datagram leaves under a policy that allows none, and an answer teaches the policy an address only from its resolver; and that a run leaves no file descriptor open. `fuzz.yml` runs each for an hour weekly on `main`, and for five minutes on a pull request that changes them or the code they fuzz; `ci-report.yml` reports a failed weekly run, and the input that failed is kept for the next. Locally, `just fuzz <target>` (see [`fuzz/README.md`](fuzz/README.md)). The library's `fuzzing` feature adds the module the targets use, which is not a stable API.
 - Async host functions through `SandboxBuilder::async_host_function`, with
-  `run_async`, `call_async`, `join_async` and `step_async` driving a bounded
+  `run`, `call`, `join` and `step` driving a bounded
   `FuturesUnordered` engine. Only the calling guest thread parks; replies are
   batched. Scheduler timers and Tokio socket readiness share the same engine.
-  Existing synchronous driving methods remain as migration adapters.
 - Pending-call snapshots, including resized and saved snapshots. Capture leaves
   original work unchanged; restore interrupts unfinished and undelivered calls
   with `EINTR`, without serializing futures, replaying handlers or undoing effects.
@@ -24,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   16-byte transport header. Rebuild runtime images with the updated drivers;
   FlatBuffer-based images are incompatible. Both embedded kernels and the native
   test fixture are rebuilt, and snapshot contract 11 requires fresh snapshots.
+- **Breaking:** `AppSandbox::run`, `call`, `join` and `step` are async-only.
+  The migration's `_async` names are consolidated into these methods and the
+  synchronous adapters are removed. `step()` has no timeout argument:
+  cancelling an unfinished drive poisons the sandbox rather than acting as a
+  bounded probe. The CLI, examples and embedding callers use the same async API.
 - Live block-list DNS checks run outside VM entries through typed async
   connect/send/sendto replies. Static policy decisions remain immediate; UDP
   connect sends nothing and each datagram send checks its destination. The
