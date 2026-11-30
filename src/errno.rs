@@ -6,10 +6,11 @@
 //! The guest is a Linux-ABI unikernel: every error a host function
 //! reports to it must be a *Linux* errno number, whatever the host OS.
 //! On Linux the host's own errno already is that number and passes
-//! through untouched.  Elsewhere the raw OS code is translated, with
-//! `io::ErrorKind` as the fallback: on Windows the Win32 and Winsock
-//! codes, on macOS the BSD numbering (the same as Linux up to `ERANGE`,
-//! except `EDEADLK`, and different after).
+//! through untouched, up to the last Linux has (`EHWPOISON`).  Elsewhere
+//! the raw OS code is translated, with `io::ErrorKind` as the fallback:
+//! on Windows the Win32 and Winsock codes, on macOS the BSD numbering
+//! (the same as Linux up to `ERANGE`, except `EDEADLK`, and different
+//! after).
 //!
 //! Callers get the errno number itself (`ECONNREFUSED` is 111) and
 //! negate it on the wire, the usual `-errno` convention.  Only the
@@ -61,6 +62,9 @@ pub const EHOSTUNREACH: i32 = 113;
 pub const EINPROGRESS: i32 = 115;
 pub const ESTALE: i32 = 116;
 pub const EDQUOT: i32 = 122;
+/// The last errno Linux has.
+#[cfg(target_os = "linux")]
+pub const EHWPOISON: i32 = 133;
 
 // Only the Windows and macOS translation tables need these.
 #[cfg(target_vendor = "apple")]
@@ -128,9 +132,14 @@ pub fn from_io(e: &io::Error) -> i32 {
         if raw <= 0 {
             return EIO;
         }
-        // A Linux host's errno *is* the guest ABI.
+        // A Linux host's errno *is* the guest ABI.  A code past the last
+        // one, which no Linux call returns but an embedder's `FsBackend`
+        // can make up, falls back to its kind, as an unknown code does
+        // elsewhere.
         #[cfg(target_os = "linux")]
-        return raw;
+        if raw <= EHWPOISON {
+            return raw;
+        }
 
         #[cfg(windows)]
         if let Some(code) = from_win32(raw) {
@@ -364,6 +373,17 @@ mod tests {
         // Even codes we don't name are passed through verbatim.
         let e = io::Error::from_raw_os_error(84); // EILSEQ
         assert_eq!(from_io(&e), 84);
+        let e = io::Error::from_raw_os_error(EHWPOISON);
+        assert_eq!(from_io(&e), EHWPOISON);
+    }
+
+    /// A code past the last Linux has, as an `FsBackend` can make up,
+    /// does not reach the guest.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_raw_errno_past_the_last_is_eio() {
+        assert_eq!(from_io(&io::Error::from_raw_os_error(EHWPOISON + 1)), EIO);
+        assert_eq!(from_io(&io::Error::from_raw_os_error(i32::MAX)), EIO);
     }
 
     #[cfg(target_vendor = "apple")]
