@@ -1,8 +1,7 @@
 [submodule "kernel/unikraft"]
 	path = kernel/unikraft
-	# Postcard transport support on top of upstream plat-hyperlight-v2.
-	url = https://github.com/jprendes/unikraft.git
-	branch = feat/postcard-protocol
+	url = https://github.com/unikraft/unikraft.git
+	branch = plat-hyperlight-v2
 [submodule "kernel/app-elfloader"]
 	path = kernel/app-elfloader
 	# The fork, for five fixes: arm64 AT_HWCAP (upstream has it in another
