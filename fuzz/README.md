@@ -23,7 +23,7 @@ cargo +nightly-2026-09-22 fuzz fmt --debug-assertions fuzz_hostfs fuzz/artifacts
 
 A guest's host call reaches Hyperlight as a Postcard message, which hyperlight-common decodes into a function name and a list of parameter values ([Hyperlight's own fuzz targets](https://github.com/hyperlight-dev/hyperlight/tree/main/fuzz) fuzz that decoding). Hyperlight then finds the function by name and converts the list to its parameter types, refusing a list of the wrong length or types before the function runs. The targets start from that list: the library's `fuzzing` module (behind the `fuzzing` feature, and not a stable API) registers the host functions as a sandbox does and calls them as Hyperlight does, with no VM.
 
-`fuzz_hostfs` and `fuzz_hostnet` also make calls of any shape: a host function, or another name, with any parameter values. Such a call must fail exactly when its arguments are not of the function's types, and when it does not, its reply must be well formed.
+`fuzz_hostfs` and `fuzz_hostnet` also make calls of any shape: a host function, or another name, with any parameter values. Such a call must fail exactly when its arguments are not of the function's types, and when it does not, it is checked as the target's own calls are.
 
 ## Targets
 
@@ -33,7 +33,7 @@ The `fs_*` functions on four mounts: a host directory read-write and read-only, 
 
 - Every reply is well formed: a status that is `0` or a Linux `-errno`, and the layout the kernel reads (`fs_stat`'s 54 bytes, a listing whose entries add up to the reply and are single components, a read no longer than asked, a link target no longer than `PATH_MAX`), within the size of one host call.
 - A read-only mount refuses every write with `EROFS`, and its backend is never asked to write.
-- After the run, nothing outside the mount has changed, no read returned a secret, no file in the mount is a hard link to a secret, and none is set-user-ID, set-group-ID or sticky.
+- After the run, nothing outside the mount has changed, no read returned a secret, no file in the mount is a hard link to a secret, and none, nor any directory in it or the mount itself, is set-user-ID, set-group-ID or sticky.
 
 ### `fuzz_hostnet`
 
@@ -41,7 +41,7 @@ The `net_*` functions under an allow list that lists nothing, and no ports to li
 
 - Every reply is well formed: a count, a file descriptor or a Linux `-errno`, packed addresses of the length their family has, `net_recvfrom`'s length matching its data and no more than asked, a `revents` per `net_poll` entry and `POLLNVAL` for a negative fd.
 - No TCP connect starts, and no datagram is sent: a send succeeds only on a connection the guest accepted. The services hear nothing.
-- A `net_poll` with a timeout other than zero is refused. The run waits as the guest and the host do, `net_poll` with a zero timeout and the host's wait between entries with none, so an input that takes long is a call that blocks: CI fails one that takes a minute (`-timeout=60`).
+- A `net_poll` with a timeout other than zero is refused. The run waits as the guest and the host do, `net_poll` with a zero timeout and the host's wait between entries with none, and on its own connects, a few seconds at most in all, so an input that takes long is a call that blocks: CI fails one that takes a minute (`-timeout=60`).
 - The run leaves no file descriptor open.
 
 The services, and the clients, are on loopback: a run sends nothing past the machine.

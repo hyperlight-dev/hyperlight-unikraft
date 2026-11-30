@@ -15,8 +15,9 @@
 //! TCP connect may start, and no datagram be sent, as the policy allows
 //! neither; the services must hear nothing; and the run must leave no file
 //! descriptor open.  The waits are those of a guest and the host between
-//! entries, with no time to wait (`net_poll` refuses any other), so a run
-//! that takes long is a call that blocked.
+//! entries, with no time to wait (`net_poll` refuses any other), and the
+//! run's own connects, a few seconds at most in all, so a run that takes
+//! long is a call that blocked.
 
 #![no_main]
 
@@ -45,6 +46,11 @@ const EINPROGRESS: i32 = 115;
 const POLLNVAL: i16 = 0x020;
 /// Peers the run keeps at once.
 const MAX_PEERS: usize = 16;
+/// Connects the run tries in all: each may wait out its timeout, on a
+/// listener whose queue is full, and a run that waits long is a hang.
+const MAX_PEER_CONNECTS: usize = 64;
+/// How long the run waits for one.
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The services the guest must not reach, on loopback.
 struct Services {
@@ -295,6 +301,8 @@ struct Guest {
     /// leave from.
     accepted: HashSet<i32>,
     peers: Vec<TcpStream>,
+    /// The connects the run has tried.
+    connects: usize,
 }
 
 impl Guest {
@@ -348,162 +356,7 @@ fn run(ops: Vec<Op>) {
 }
 
 fn step(calls: &HostCalls, guest: &mut Guest, op: Op) {
-    let int_call = |name: &str, args| int(name, call(calls, name, args));
-    let bytes_call = |name: &str, args| bytes(name, call(calls, name, args));
-    let fd = |f: Fd| ParameterValue::Int(guest.fd(f));
     match op {
-        Op::Socket(family, ty, proto) => {
-            let args = vec![
-                ParameterValue::Int(family.get()),
-                ParameterValue::Int(ty.get()),
-                ParameterValue::Int(proto.get()),
-            ];
-            let new = int_call("net_socket", args);
-            if new >= 0 {
-                guest.give(new, false);
-            }
-        }
-        Op::Bind(f, addr) => {
-            let mut args = vec![fd(f)];
-            args.extend(addr.args());
-            int_call("net_bind", args);
-        }
-        Op::Listen(f, backlog) => {
-            int_call("net_listen", vec![fd(f), ParameterValue::Int(backlog)]);
-        }
-        Op::Accept(f) => {
-            let reply = bytes_call("net_accept", vec![fd(f)]);
-            let status = reply_status("net_accept", &reply);
-            if status < 0 {
-                return check_error_reply("net_accept", &reply, status);
-            }
-            if reply.len() > 4 {
-                check_addr("net_accept", &reply[4..], false);
-            }
-            guest.give(status, true);
-        }
-        Op::Connect(f, addr) => {
-            let sock = guest.fd(f);
-            let stream = sock_type(calls, sock) == Some(SOCK_STREAM);
-            let mut args = vec![ParameterValue::Int(sock)];
-            args.extend(addr.args());
-            let r = int_call("net_connect", args);
-            // A UDP connect sends nothing, and is not checked: its sends are.
-            assert!(
-                !stream || (r != 0 && r != -EINPROGRESS),
-                "net_connect to {addr:?} started under a policy that allows nothing"
-            );
-        }
-        Op::Send(f, data) => {
-            let sock = guest.fd(f);
-            let len = data.len();
-            let sent = int_call(
-                "net_send",
-                vec![ParameterValue::Int(sock), ParameterValue::VecBytes(data)],
-            );
-            check_sent("net_send", guest, sock, sent, len);
-        }
-        Op::SendTo(f, data, addr) => {
-            let sock = guest.fd(f);
-            let len = data.len();
-            let mut args = vec![ParameterValue::Int(sock), ParameterValue::VecBytes(data)];
-            args.extend(addr.args());
-            let sent = int_call("net_sendto", args);
-            check_sent("net_sendto", guest, sock, sent, len);
-        }
-        Op::RecvFrom(f, len) => {
-            let reply = bytes_call("net_recvfrom", vec![fd(f), ParameterValue::Int(len)]);
-            let status = reply_status("net_recvfrom", &reply);
-            if status < 0 {
-                return check_error_reply("net_recvfrom", &reply, status);
-            }
-            let addr_len = check_addr("net_recvfrom", &reply[4..], true);
-            let data = reply.len() - 4 - addr_len;
-            assert_eq!(
-                status as usize, data,
-                "net_recvfrom: a length other than its data's"
-            );
-            assert!(
-                data <= usize::try_from(len).unwrap_or(0),
-                "net_recvfrom: {data} bytes, past the {len} asked"
-            );
-        }
-        Op::Shutdown(f, how) => {
-            int_call("net_shutdown", vec![fd(f), ParameterValue::Int(how)]);
-        }
-        Op::Close(f) => {
-            let sock = guest.fd(f);
-            if int_call("net_close", vec![ParameterValue::Int(sock)]) == 0 {
-                guest.accepted.remove(&sock);
-            }
-        }
-        Op::Disconnect(f) => {
-            int_call("net_disconnect", vec![fd(f)]);
-        }
-        Op::GetPeerName(f) => name_reply(
-            "net_getpeername",
-            bytes_call("net_getpeername", vec![fd(f)]),
-        ),
-        Op::GetSockName(f) => name_reply(
-            "net_getsockname",
-            bytes_call("net_getsockname", vec![fd(f)]),
-        ),
-        Op::GetSockOpt(f, opt) => {
-            let (level, name) = opt.get();
-            let args = vec![fd(f), ParameterValue::Int(level), ParameterValue::Int(name)];
-            // A value, which may be negative, or -errno: only the shape.
-            match call(calls, "net_getsockopt", args) {
-                ReturnValue::Int(_) => {}
-                other => panic!("net_getsockopt: returned {other:?}, not an i32"),
-            }
-        }
-        Op::SetSockOpt(f, opt, value) => {
-            let (level, name) = opt.get();
-            let args = vec![
-                fd(f),
-                ParameterValue::Int(level),
-                ParameterValue::Int(name),
-                ParameterValue::Int(value),
-            ];
-            int_call("net_setsockopt", args);
-        }
-        Op::Poll(entries, extra, timeout) => {
-            let mut packed = Vec::new();
-            for (f, events) in &entries {
-                packed.extend(guest.fd(*f).to_le_bytes());
-                packed.extend(events.to_le_bytes());
-                packed.extend([0, 0]);
-            }
-            packed.extend(&extra);
-            let count = packed.len() / 8;
-            let reply = bytes_call(
-                "net_poll",
-                vec![
-                    ParameterValue::VecBytes(packed.clone()),
-                    ParameterValue::Int(timeout),
-                ],
-            );
-            let ready = reply_status("net_poll", &reply);
-            assert_eq!(reply.len(), 4 + 2 * count, "net_poll: a revents per entry");
-            if timeout != 0 {
-                assert!(ready < 0, "net_poll: a timeout of {timeout} ms was taken");
-                return;
-            }
-            if ready >= 0 {
-                assert!(
-                    ready as usize <= count,
-                    "net_poll: {ready} ready of {count}"
-                );
-            }
-            // An fd the guest does not hold is POLLNVAL, and nothing else.
-            for (i, revents) in reply[4..].chunks(2).enumerate() {
-                let revents = i16::from_le_bytes([revents[0], revents[1]]);
-                let entry = i32::from_le_bytes(packed[i * 8..i * 8 + 4].try_into().unwrap());
-                if entry < 0 {
-                    assert_eq!(revents, POLLNVAL, "net_poll: fd {entry}");
-                }
-            }
-        }
         Op::Wait => {
             calls.net_wait(Duration::ZERO);
         }
@@ -512,15 +365,16 @@ fn step(calls: &HostCalls, guest: &mut Guest, op: Op) {
             guest.accepted.clear();
         }
         Op::PeerConnect(f) => {
-            if guest.peers.len() >= MAX_PEERS {
+            if guest.peers.len() >= MAX_PEERS || guest.connects >= MAX_PEER_CONNECTS {
                 return;
             }
             let Some(addr) = reachable(calls, guest.fd(f), SOCK_STREAM) else {
                 return;
             };
-            // On loopback a connect to a listener is done at once, and one
-            // to anything else refused at once.
-            if let Ok(peer) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+            guest.connects += 1;
+            // On loopback a connect to a listener is done at once, unless
+            // its queue is full, and one to anything else refused at once.
+            if let Ok(peer) = TcpStream::connect_timeout(&addr, PEER_CONNECT_TIMEOUT) {
                 peer.set_nonblocking(true).unwrap();
                 guest.peers.push(peer);
             }
@@ -555,24 +409,198 @@ fn step(calls: &HostCalls, guest: &mut Guest, op: Op) {
             }
         }
         Op::Raw(raw) => {
-            let Some((name, args, reply)) = raw.call(calls) else {
-                return;
-            };
-            let status = match reply {
-                ReturnValue::VecBytes(reply) => reply_status(&name, &reply),
-                // net_getsockopt's value may be negative.
-                ReturnValue::Int(v) if name == "net_getsockopt" => v,
-                reply => int(&name, reply),
-            };
-            // The sockets it gave the guest, or took, as the typed calls'
-            match (name.as_str(), args.first()) {
-                ("net_socket", _) if status >= 0 => guest.give(status, false),
-                ("net_accept", _) if status >= 0 => guest.give(status, true),
-                ("net_close", Some(ParameterValue::Int(fd))) if status == 0 => {
-                    guest.accepted.remove(fd);
-                }
-                _ => {}
+            if let Some((name, args, reply)) = raw.call(calls) {
+                check_reply(calls, guest, &name, &args, reply);
             }
+        }
+        op => {
+            let (name, args) = args(guest, op);
+            let reply = call(calls, name, args.clone());
+            check_reply(calls, guest, name, &args, reply);
+        }
+    }
+}
+
+/// The host function `op` calls, and its arguments.
+fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
+    let fd = |f: Fd| ParameterValue::Int(guest.fd(f));
+    match op {
+        Op::Socket(family, ty, proto) => (
+            "net_socket",
+            vec![
+                ParameterValue::Int(family.get()),
+                ParameterValue::Int(ty.get()),
+                ParameterValue::Int(proto.get()),
+            ],
+        ),
+        Op::Bind(f, addr) => {
+            let mut args = vec![fd(f)];
+            args.extend(addr.args());
+            ("net_bind", args)
+        }
+        Op::Listen(f, backlog) => ("net_listen", vec![fd(f), ParameterValue::Int(backlog)]),
+        Op::Accept(f) => ("net_accept", vec![fd(f)]),
+        Op::Connect(f, addr) => {
+            let mut args = vec![fd(f)];
+            args.extend(addr.args());
+            ("net_connect", args)
+        }
+        Op::Send(f, data) => ("net_send", vec![fd(f), ParameterValue::VecBytes(data)]),
+        Op::SendTo(f, data, addr) => {
+            let mut args = vec![fd(f), ParameterValue::VecBytes(data)];
+            args.extend(addr.args());
+            ("net_sendto", args)
+        }
+        Op::RecvFrom(f, len) => ("net_recvfrom", vec![fd(f), ParameterValue::Int(len)]),
+        Op::Shutdown(f, how) => ("net_shutdown", vec![fd(f), ParameterValue::Int(how)]),
+        Op::Close(f) => ("net_close", vec![fd(f)]),
+        Op::Disconnect(f) => ("net_disconnect", vec![fd(f)]),
+        Op::GetPeerName(f) => ("net_getpeername", vec![fd(f)]),
+        Op::GetSockName(f) => ("net_getsockname", vec![fd(f)]),
+        Op::GetSockOpt(f, opt) => {
+            let (level, name) = opt.get();
+            (
+                "net_getsockopt",
+                vec![fd(f), ParameterValue::Int(level), ParameterValue::Int(name)],
+            )
+        }
+        Op::SetSockOpt(f, opt, value) => {
+            let (level, name) = opt.get();
+            (
+                "net_setsockopt",
+                vec![
+                    fd(f),
+                    ParameterValue::Int(level),
+                    ParameterValue::Int(name),
+                    ParameterValue::Int(value),
+                ],
+            )
+        }
+        Op::Poll(entries, extra, timeout) => {
+            let mut packed = Vec::new();
+            for (f, events) in &entries {
+                packed.extend(guest.fd(*f).to_le_bytes());
+                packed.extend(events.to_le_bytes());
+                packed.extend([0, 0]);
+            }
+            packed.extend(&extra);
+            (
+                "net_poll",
+                vec![
+                    ParameterValue::VecBytes(packed),
+                    ParameterValue::Int(timeout),
+                ],
+            )
+        }
+        Op::Wait
+        | Op::Reset
+        | Op::PeerConnect(_)
+        | Op::PeerDatagram(..)
+        | Op::PeerSend(..)
+        | Op::PeerRead(_)
+        | Op::PeerClose(_)
+        | Op::Raw(_) => unreachable!("step makes these itself"),
+    }
+}
+
+/// Check host function `name`'s reply to `args`, alike for a call the run
+/// made and one the input did, and note the sockets it gave the guest or
+/// took.
+fn check_reply(
+    calls: &HostCalls,
+    guest: &mut Guest,
+    name: &str,
+    args: &[ParameterValue],
+    reply: ReturnValue,
+) {
+    use ParameterValue::{Int, VecBytes};
+    match (name, args) {
+        ("net_socket", _) => {
+            let new = int(name, reply);
+            if new >= 0 {
+                guest.give(new, false);
+            }
+        }
+        ("net_accept", _) => {
+            let reply = bytes(name, reply);
+            let status = reply_status(name, &reply);
+            if status < 0 {
+                return check_error_reply(name, &reply, status);
+            }
+            if reply.len() > 4 {
+                check_addr(name, &reply[4..], false);
+            }
+            guest.give(status, true);
+        }
+        ("net_connect", [Int(sock), ..]) => {
+            let r = int(name, reply);
+            // A UDP connect sends nothing, and is not checked: its sends
+            // are.  A connect leaves the socket's type as it was.
+            let stream = sock_type(calls, *sock) == Some(SOCK_STREAM);
+            assert!(
+                !stream || (r != 0 && r != -EINPROGRESS),
+                "{name}: {args:?} started under a policy that allows nothing"
+            );
+        }
+        ("net_send" | "net_sendto", [Int(sock), VecBytes(data), ..]) => {
+            check_sent(name, guest, *sock, int(name, reply), data.len());
+        }
+        ("net_recvfrom", [_, Int(len)]) => {
+            let reply = bytes(name, reply);
+            let status = reply_status(name, &reply);
+            if status < 0 {
+                return check_error_reply(name, &reply, status);
+            }
+            let addr_len = check_addr(name, &reply[4..], true);
+            let data = reply.len() - 4 - addr_len;
+            assert_eq!(
+                status as usize, data,
+                "{name}: a length other than its data's"
+            );
+            assert!(
+                data <= usize::try_from(*len).unwrap_or(0),
+                "{name}: {data} bytes, past the {len} asked"
+            );
+        }
+        ("net_close", [Int(sock)]) => {
+            if int(name, reply) == 0 {
+                guest.accepted.remove(sock);
+            }
+        }
+        ("net_getpeername" | "net_getsockname", _) => name_reply(name, bytes(name, reply)),
+        // A value, which may be negative, or -errno: only the shape.
+        ("net_getsockopt", _) => match reply {
+            ReturnValue::Int(_) => {}
+            other => panic!("{name}: returned {other:?}, not an i32"),
+        },
+        ("net_poll", [VecBytes(packed), Int(timeout)]) => {
+            let count = packed.len() / 8;
+            let reply = bytes(name, reply);
+            let ready = reply_status(name, &reply);
+            assert_eq!(reply.len(), 4 + 2 * count, "{name}: a revents per entry");
+            if *timeout != 0 {
+                assert!(ready < 0, "{name}: a timeout of {timeout} ms was taken");
+                return;
+            }
+            if ready >= 0 {
+                assert!(ready as usize <= count, "{name}: {ready} ready of {count}");
+            }
+            // An fd the guest does not hold is POLLNVAL, and nothing else.
+            for (i, revents) in reply[4..].chunks(2).enumerate() {
+                let revents = i16::from_le_bytes([revents[0], revents[1]]);
+                let entry = i32::from_le_bytes(packed[i * 8..i * 8 + 4].try_into().unwrap());
+                if entry < 0 {
+                    assert_eq!(revents, POLLNVAL, "{name}: fd {entry}");
+                }
+            }
+        }
+        // The other net_* functions, and the fs_* ones, which with no
+        // mount answer every call with an errno
+        _ => {
+            match reply {
+                ReturnValue::VecBytes(reply) => reply_status(name, &reply),
+                reply => int(name, reply),
+            };
         }
     }
 }

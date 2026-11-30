@@ -96,6 +96,7 @@ jobs:
       # The corpus the last run on main left: without it each run starts
       # from nothing, and coverage-guided fuzzing never builds on itself
       - name: Restore the corpus
+        id: corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
@@ -116,9 +117,10 @@ jobs:
           mkdir -p "fuzz/corpus/$TARGET"
           cp fuzz/artifacts/"$TARGET"/* "fuzz/corpus/$TARGET/" || true
 
-      # After a failure too, so that the corpus a long run grew is kept
+      # After a failure too, so that the corpus a long run grew is kept; not
+      # after one before the restore, which would save an empty corpus over it
       - name: Save the corpus
-        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.corpus.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
