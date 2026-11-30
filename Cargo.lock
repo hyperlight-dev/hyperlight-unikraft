@@ -763,7 +763,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-common"
 version = "0.19.0"
-source = "git+https://github.com/hyperlight-dev/hyperlight.git?branch=main#209f9e71a426e404191abcf4b320cb47ae58e7e0"
+source = "git+https://github.com/hyperlight-dev/hyperlight.git?rev=209f9e71a426e404191abcf4b320cb47ae58e7e0#209f9e71a426e404191abcf4b320cb47ae58e7e0"
 dependencies = [
  "anyhow",
  "bitflags 2.13.1",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-host"
 version = "0.19.0"
-source = "git+https://github.com/hyperlight-dev/hyperlight.git?branch=main#209f9e71a426e404191abcf4b320cb47ae58e7e0"
+source = "git+https://github.com/hyperlight-dev/hyperlight.git?rev=209f9e71a426e404191abcf4b320cb47ae58e7e0#209f9e71a426e404191abcf4b320cb47ae58e7e0"
 dependencies = [
  "anyhow",
  "bindgen",

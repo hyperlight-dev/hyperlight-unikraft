@@ -38,7 +38,7 @@ mshv = ["hyperlight-host/mshv3"]
 cpio = ["dep:tar"]
 
 [dependencies]
-hyperlight-common = { git = "https://github.com/hyperlight-dev/hyperlight.git", branch = "main" }
+hyperlight-common = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "209f9e71a426e404191abcf4b320cb47ae58e7e0" }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -85,12 +85,12 @@ sha2 = { version = "0.11", optional = true }
 #   Windows — WHP, compiled in unconditionally for the target (no feature).
 #   macOS   — Hypervisor.framework via the default `hvf` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", branch = "main", default-features = false, features = ["kvm", "build-metadata"] }
+hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "209f9e71a426e404191abcf4b320cb47ae58e7e0", default-features = false, features = ["kvm", "build-metadata"] }
 
 # Non-Linux keeps hyperlight's defaults: HVF (macOS) is on, WHP (Windows) is
 # unconditional, and the Linux-only kvm/mshv3 features are inert here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", branch = "main" }
+hyperlight-host = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "209f9e71a426e404191abcf4b320cb47ae58e7e0" }
 
 [target.'cfg(windows)'.dependencies]
 # Private working set for the bench RSS line (already in the tree via clap).
