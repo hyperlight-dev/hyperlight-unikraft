@@ -664,15 +664,21 @@ async fn python_checkpoint_resumes_mid_call() {
 
 /// Capture preserves the source queues; each restore reconstructs private
 /// cursors, including after wraparound and before multi-buffer requests.
-#[test]
-fn python_snapshot_preserves_source_and_restored_transport() {
+#[tokio::test]
+async fn python_snapshot_preserves_source_and_restored_transport() {
     let mut sandbox = boot_python();
     for generation in 0..3 {
         for _ in 0..40 {
-            sandbox.run("pass").expect("advance live queue cursors");
+            sandbox
+                .run("pass")
+                .await
+                .expect("advance live queue cursors");
         }
         let snapshot = sandbox.snapshot().expect("snapshot");
-        sandbox.run("print('source')").expect("run after capture");
+        sandbox
+            .run("print('source')")
+            .await
+            .expect("run after capture");
         assert_eq!(sandbox.drain_output(), "source\n");
 
         let mut restored = SandboxBuilder::from_snapshot(snapshot)
@@ -681,6 +687,7 @@ fn python_snapshot_preserves_source_and_restored_transport() {
         let script = format!("print('restored {generation}')\n#{}", "x".repeat(48 * 1024));
         restored
             .run(script)
+            .await
             .expect("multi-buffer call after restore");
         assert_eq!(restored.drain_output(), format!("restored {generation}\n"));
         sandbox = restored;

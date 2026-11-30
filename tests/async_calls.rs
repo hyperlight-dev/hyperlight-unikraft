@@ -16,6 +16,83 @@ fn python() -> SandboxBuilder {
 }
 
 #[tokio::test]
+async fn fatal_signal_cancels_an_unfinished_host_call() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let started = Arc::new(AtomicBool::new(false));
+    let (send, receive) = futures::channel::oneshot::channel::<String>();
+    let receive = Mutex::new(Some(receive));
+    let pending_started = started.clone();
+    let mut sandbox = python()
+        .host_function("started", move |_| {
+            Ok(started.load(Ordering::SeqCst).to_string())
+        })
+        .async_host_function("wait", move |_| {
+            let receive = receive.lock().unwrap().take().unwrap();
+            let started = pending_started.clone();
+            async move {
+                started.store(true, Ordering::SeqCst);
+                receive.await.map_err(|error| error.to_string())
+            }
+        })
+        .boot()
+        .unwrap();
+    let child_code = serde_json::to_string(&format!("{RAW_HOST_CALL}\nraw_call('wait')")).unwrap();
+    let script = format!(
+        r#"{RAW_HOST_CALL}
+import signal, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", {child_code}])
+while raw_call("started") != b"true":
+    time.sleep(0.001)
+child.kill()
+assert child.wait() == -signal.SIGKILL
+time.sleep(0.001)
+"#
+    );
+    tokio::time::timeout(Duration::from_secs(5), sandbox.run(script))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}: {}", sandbox.drain_output()));
+    assert!(send.is_canceled());
+}
+
+#[tokio::test]
+async fn concurrent_waitpid_waiters_receive_their_own_notifications() {
+    let mut sandbox = python().boot().unwrap();
+    let script = r#"
+import subprocess, sys, threading
+children = [
+    subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+                     stdin=subprocess.PIPE)
+    for _ in range(2)
+]
+started = [threading.Event(), threading.Event()]
+done = [threading.Event(), threading.Event()]
+results = [None, None]
+def wait_child(index):
+    started[index].set()
+    results[index] = children[index].wait()
+    done[index].set()
+threads = [threading.Thread(target=wait_child, args=(i,)) for i in range(2)]
+for thread in threads:
+    thread.start()
+for event in started:
+    assert event.wait(1)
+for index in [1, 0]:
+    children[index].stdin.write(b"x")
+    children[index].stdin.close()
+    assert done[index].wait(2), index
+    assert results[index] == 0, results
+for thread in threads:
+    thread.join()
+"#;
+    tokio::time::timeout(Duration::from_secs(8), sandbox.run(script))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}: {}", sandbox.drain_output()));
+}
+
+#[tokio::test]
 async fn async_values_errors_and_sync_fast_path() {
     let mut sandbox = python()
         .host_function("sync", |_| Ok("42".into()))

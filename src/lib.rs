@@ -57,6 +57,7 @@ mod hostfs;
 mod hostnet;
 pub mod net_policy;
 mod profile;
+mod timer;
 
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
 pub use hostfs::{DirEntry, FileStat, FsBackend, S_IFDIR, S_IFMT, S_IFREG};

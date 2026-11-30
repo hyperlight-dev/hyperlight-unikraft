@@ -172,6 +172,10 @@ request ID or completion record sent to the guest. If host-call results are
 ready too, their completion entry also services the timer: no extra VM entry
 or timer-registration host call is needed.
 
+On Linux, scheduler waits use a monotonic `timerfd` through Tokio readiness,
+falling back to Tokio timers if the native timer is unavailable. Other platforms
+use Tokio timers.
+
 Scheduler timers do not prevent snapshots. Restore discards the old host timer;
 the resumed guest reports its next deadline as before. Poison-on-drop and
 teardown clear timers together with pending calls. Socket readiness now uses

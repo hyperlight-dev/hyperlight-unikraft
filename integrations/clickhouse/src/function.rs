@@ -297,7 +297,10 @@ impl Function {
         // Through the exchange, as a block's rows are: a body may be longer than one call carries
         exchange.lock().unwrap().begin(spec.to_string());
         sandbox.drain_output();
-        if let Err(e) = sandbox.run(format!("{GUEST}\n_clickhouse_define()\n")) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        if let Err(e) = runtime.block_on(sandbox.run(format!("{GUEST}\n_clickhouse_define()\n"))) {
             return Err(failure(&sandbox, e));
         }
         sandbox.drain_output();
@@ -467,6 +470,7 @@ pub struct Guest {
     sandbox: AppSandbox,
     snapshot: Arc<Snapshot>,
     exchange: Arc<Mutex<Exchange>>,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Guest {
@@ -534,10 +538,14 @@ impl Guest {
         let exchange = Arc::new(Mutex::new(Exchange::default()));
         let builder = SandboxBuilder::from_snapshot(snapshot.clone());
         let sandbox = exchange_functions(builder, &exchange).boot()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         Ok(Guest {
             sandbox,
             snapshot,
             exchange,
+            runtime,
         })
     }
 
@@ -582,7 +590,7 @@ impl Guest {
     pub fn run(&mut self, rows: String) -> Result<String, Error> {
         self.sandbox.drain_output();
         self.exchange.lock().unwrap().begin(rows);
-        let call = self.sandbox.call(BLOCK, "");
+        let call = self.runtime.block_on(self.sandbox.call(BLOCK, ""));
         let finished = self.exchange.lock().unwrap().finish();
         match (call, finished) {
             (_, Err(message)) => Err(Error::Guest(message)),

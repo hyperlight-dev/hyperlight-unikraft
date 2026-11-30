@@ -9,6 +9,11 @@ The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft
 
 Users don't need to build these — `hluk` embeds the one for its host via `include_bytes!`. Only the rootfs (built with `just build-rootfs`) needs to be produced by users.
 
+Fatal signals interrupt pending async host calls and cancel their host requests,
+so process termination does not wait for an embedder future to complete.
+Concurrent `waitpid` callers have separate wake semaphores so a waiter for one
+child cannot consume another waiter's notification.
+
 ## Configuration
 
 See `../defconfig-elfloader` for the full kconfig used to build this kernel. The arm64 build adds `../defconfig-elfloader.arm64` on top.
