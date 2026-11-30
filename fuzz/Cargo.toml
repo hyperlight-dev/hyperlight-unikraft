@@ -13,9 +13,9 @@ libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 # The library alone, with the module the targets drive the host functions
 # through
 hyperlight-unikraft = { path = "..", default-features = false, features = ["fuzzing"] }
-# Arbitrary parameter values, for calls of the wrong shape; the version the
+# Arbitrary parameter values, for calls of the wrong shape; the revision the
 # library's hyperlight-host uses
-hyperlight-common = { version = "0.19", features = ["fuzzing"] }
+hyperlight-common = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "209f9e71a426e404191abcf4b320cb47ae58e7e0", features = ["fuzzing"] }
 tempfile = "3"
 
 [[bin]]

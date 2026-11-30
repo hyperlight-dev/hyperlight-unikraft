@@ -19,6 +19,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek, SeekFrom};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -424,7 +425,7 @@ mod scratch_tests {
 const PAGE_SIZE: usize = hyperlight_common::vmem::PAGE_SIZE;
 
 /// What the guest keeps back from each half of the G2H pool: the
-/// message header, and a 4 KiB reserve for the FlatBuffer framing
+/// message header, and a 4 KiB reserve for the Postcard control data
 /// (`HL_HCALL_FRAMING` in `plat/hyperlight/hcall.c`).
 const MSG_OVERHEAD: usize = hyperlight_common::transport::MsgHeader::SIZE + 4096;
 
@@ -438,7 +439,7 @@ const G2H_POOL_PAGES: usize = 2 * G2H_HALF_PAGES;
 
 /// Largest payload of one host call, in either direction: exactly what
 /// the guest computes from the pool geometry (`hl_hcall_max_payload()`
-/// in `plat/hyperlight/hcall.c`), 69,620 bytes.  The host decides it
+/// in `plat/hyperlight/hcall.c`), 69,616 bytes. The host decides it
 /// alone, through the pool sizes, and the guest sizes every transfer
 /// buffer from it.  So a guest never sends more than this, and the host
 /// functions that hand back data (`fs_*` reads and listings,
@@ -469,7 +470,7 @@ const H2G_POOL_PAGES: usize = H2G_BUFFERS * H2G_BUFFER_SIZE / PAGE_SIZE;
 
 /// The most a guest function call's strings may hold together (a script
 /// and its environment version, say): [`GUEST_CALL_MAX`] less a 4 KiB
-/// reserve for the FlatBuffer framing, as a host call keeps
+/// reserve for the Postcard control data, as a host call keeps
 /// ([`MSG_OVERHEAD`]).  A larger call is refused before it is sent
 /// ([`Error::CallTooLarge`]).
 pub const CALL_PAYLOAD_MAX: usize = GUEST_CALL_MAX - 4096;
@@ -1277,6 +1278,7 @@ impl GuestConfig {
         mounts: Vec<Mount>,
         network: Option<NetworkPolicy>,
         listen_ports: Option<ListenPorts>,
+        listen_redirect: Option<IpAddr>,
     ) -> Self {
         // Networking is opt-in: no policy, no host sockets and nothing for
         // the inter-step wait to watch (the `net_*` functions still exist,
@@ -1288,7 +1290,9 @@ impl GuestConfig {
                 .as_ref()
                 .map(|_| NetworkPolicy::AllowList(AllowList::empty()))
         });
-        let net = network.map(|policy| Arc::new(hostnet::Net::new(policy, listen_ports)));
+        let net = network.map(|policy| {
+            Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
+        });
         Self {
             cmdline,
             scratch_size,
@@ -2142,6 +2146,7 @@ fn assemble_sandbox(
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
     host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
@@ -2217,6 +2222,7 @@ fn assemble_sandbox(
         mounts,
         network,
         listen_ports,
+        listen_redirect,
     )
     .with_host_functions(host_functions)
     .with_host_write_err(host_write_err)
@@ -2265,6 +2271,7 @@ pub struct SandboxBuilder {
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
     env_vars: Vec<(String, String)>,
     resolv_conf: Option<String>,
     host_functions: std::collections::BTreeMap<String, HostFunction>,
@@ -2296,6 +2303,7 @@ impl SandboxBuilder {
             mounts: Vec::new(),
             network: None,
             listen_ports: None,
+            listen_redirect: None,
             env_vars: Vec::new(),
             resolv_conf: None,
             host_functions: std::collections::BTreeMap::new(),
@@ -2324,7 +2332,7 @@ impl SandboxBuilder {
     ///
     /// **Advanced.** The embedded kernel is the only combination this crate is
     /// tested against; an external kernel must match the ABI the host expects
-    /// (PEB layout, load/base address, and the host-function set the drivers
+    /// (entry ABI, load/base address, and the host-function set the drivers
     /// rely on) or the guest faults at boot.  Add an [`initrd`](Self::initrd)
     /// if the external kernel also wants a rootfs.
     pub fn from_kernel(path: impl Into<PathBuf>) -> Self {
@@ -2340,7 +2348,9 @@ impl SandboxBuilder {
     ///
     /// The guest re-establishes its own host sockets on its first step: a
     /// listener is bound again (its port must be in this sandbox's
-    /// [`listen_ports`](Self::listen_ports)), and connections whose peers
+    /// [`listen_ports`](Self::listen_ports); under
+    /// [`redirect_listeners`](Self::redirect_listeners), on a new port of
+    /// the host's), and connections whose peers
     /// died with the old host read as closed.  Nothing needs to be saved
     /// beside the snapshot.
     ///
@@ -2412,6 +2422,47 @@ impl SandboxBuilder {
     /// it may open no connection of its own.
     pub fn listen_ports(mut self, ports: ListenPorts) -> Self {
         self.listen_ports = Some(ports);
+        self
+    }
+
+    /// Bind the guest's TCP listeners at `ip`, on ports the host picks,
+    /// whatever address and port the guest asks for: a guest that binds
+    /// `0.0.0.0:80` is reachable at `ip` only, and two sandboxes restored
+    /// from one snapshot each get a port of their own.
+    /// [`AppSandbox::listen_addr`] says where the guest's port is.  The
+    /// guest still sees the address it bound (`getsockname`), for the
+    /// listener and the connections it accepts, and its port must still
+    /// be in [`listen_ports`](Self::listen_ports).  Applies only with a
+    /// [`network`](Self::network) policy or listen ports.
+    ///
+    /// The host cannot tell a listener from a client choosing its source
+    /// address before `listen` or `connect`, so a stream socket bound to a
+    /// port of the guest's choosing is bound at `listen` (at `ip`) or at
+    /// `connect` (where the guest asked); two may not have one guest port
+    /// (`EADDRINUSE`).  One bound to port 0 is bound at `ip` at once, so
+    /// the guest can ask which port it got before it listens, and is known
+    /// by that port; a connect from it comes from `ip`.  Datagram sockets
+    /// are bound where the guest asks.
+    ///
+    /// An IPv4 `ip` serves the guest's IPv6 sockets as its IPv4-mapped
+    /// form; an IPv6 one serves IPv4 sockets only if it has an IPv4
+    /// counterpart (IPv4-mapped, `::1` or `::`), and their `listen` fails
+    /// with `EAFNOSUPPORT` otherwise.
+    ///
+    /// ```no_run
+    /// # use std::net::Ipv4Addr;
+    /// # use hyperlight_unikraft::{ListenPorts, SandboxBuilder};
+    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///     .listen_ports(ListenPorts::from_ports([8080]))
+    ///     .redirect_listeners(Ipv4Addr::LOCALHOST)
+    ///     .boot()?;
+    /// sandbox.submit("import socket; s = socket.socket(); s.bind(('0.0.0.0', 8080)); s.listen(); s.accept()")?;
+    /// // 127.0.0.1 and a port of the host's.
+    /// let addr = sandbox.listen_addr(8080).expect("the guest listens on 8080");
+    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// ```
+    pub fn redirect_listeners(mut self, ip: impl Into<IpAddr>) -> Self {
+        self.listen_redirect = Some(ip.into());
         self
     }
 
@@ -2598,6 +2649,7 @@ impl SandboxBuilder {
             mounts,
             network,
             listen_ports,
+            listen_redirect,
             env_vars,
             resolv_conf,
             host_functions,
@@ -2642,6 +2694,7 @@ impl SandboxBuilder {
                     mounts,
                     network,
                     listen_ports,
+                    listen_redirect,
                     host_functions,
                     host_write_err,
                     guest_log_level,
@@ -2695,6 +2748,7 @@ impl SandboxBuilder {
                     mounts,
                     network,
                     listen_ports,
+                    listen_redirect,
                     host_functions,
                     host_write_err,
                     guest_log_level,
@@ -3397,6 +3451,20 @@ impl AppSandbox {
     pub fn interrupt_handle(&self) -> Arc<dyn hyperlight_host::hypervisor::InterruptHandle> {
         self.sandbox.interrupt_handle()
     }
+
+    /// Where the host listens for the guest's TCP listener on `port`, the
+    /// port the guest bound: under
+    /// [`SandboxBuilder::redirect_listeners`], the redirect address and the
+    /// port the host picked; otherwise the address the guest bound.  A
+    /// listener the guest bound to port 0 is known by the port it was
+    /// given.  `None` if the guest does not listen on `port`.  A restore
+    /// binds the listeners again ([`restore`](Self::restore) and
+    /// [`restore_from`](Self::restore_from) return once they are), under a
+    /// redirect on new ports; one the guest bound to port 0 is given a new
+    /// guest port too.
+    pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
+        self.config.net.as_ref()?.listen_addr(port)
+    }
 }
 
 /// Restore a sandbox from a saved snapshot — the [`SandboxBuilder::from_snapshot`]
@@ -3413,6 +3481,7 @@ fn restore_snapshot(
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
     host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
@@ -3428,6 +3497,7 @@ fn restore_snapshot(
         mounts,
         network,
         listen_ports,
+        listen_redirect,
     )
     .with_host_functions(host_functions)
     .with_host_write_err(host_write_err)
@@ -3594,7 +3664,7 @@ mod tests {
     /// A name given twice reaches the guest once, with the last value.
     #[test]
     fn env_names_given_twice_keep_the_last() {
-        let config = GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, None);
+        let config = GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, None, None);
         config.set_env_vars(&[("A", "1"), ("B", "2"), ("A", "3")]);
         assert_eq!(*config.env_str.lock().unwrap(), "B=2\0A=3\0");
     }
@@ -3604,7 +3674,8 @@ mod tests {
     /// leaves it off.
     #[test]
     fn listen_ports_alone_enable_networking() {
-        let config = |ports| GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, ports);
+        let config =
+            |ports| GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, ports, None);
         assert!(config(None).net.is_none());
         assert!(config(Some(ListenPorts::from_ports([8080]))).net.is_some());
     }
@@ -3677,6 +3748,7 @@ mod tests {
             0,
             0,
             Vec::new(),
+            None,
             None,
             None,
         );
@@ -3953,416 +4025,6 @@ mod tests {
                 "{bad:?} was accepted"
             );
         }
-    }
-
-    /// Reproduce the exact byte output of the C `fb_encode_generic` encoder
-    /// for `fs_stat(0, "hello.txt")` and verify Hyperlight can parse it.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip() {
-        // Construct the exact bytes the C fb_encode_generic would produce
-        // for hl_hcall_vecbytes("fs_stat", [hlint(0), hlstring("hello.txt")], 2).
-        //
-        // This replicates the logic in hcall.c fb_encode_generic.
-        let c_bytes = build_c_generic_fb(
-            "fs_stat",
-            2, // HL_FCT_HOST
-            9, // HL_RT_VECBYTES (= hlsizeprefixedbuffer)
-            &[CParam::Int(0), CParam::Str("hello.txt")],
-        );
-
-        eprintln!("C-encoded ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        // Try to parse the C-style bytes.
-        let c_parsed = decode_c_call(&c_bytes);
-        assert!(
-            c_parsed.is_ok(),
-            "C-encoded FunctionCall should parse: {:?}",
-            c_parsed.err()
-        );
-        let c_parsed = c_parsed.unwrap();
-        assert_eq!(c_parsed.function_name, "fs_stat");
-    }
-
-    /// Roundtrip test for fs_write_bytes with empty VecBytes.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip_write() {
-        let c_bytes = build_c_generic_fb(
-            "fs_write_bytes",
-            2, // HL_FCT_HOST
-            0, // HL_RT_INT
-            &[
-                CParam::Int(0),             // mount_idx
-                CParam::Str("written.txt"), // path
-                CParam::ULong(0),           // offset
-                CParam::Int(0),             // append
-                CParam::VecBytes(&[]),      // empty data
-            ],
-        );
-
-        eprintln!("C-encoded fs_write_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let result = decode_c_call(&c_bytes);
-        match &result {
-            Ok(fc) => eprintln!("PARSED: name={}", fc.function_name),
-            Err(e) => eprintln!("FAILED: {:?}", e),
-        }
-        assert!(result.is_ok(), "Should parse: {:?}", result.err());
-    }
-
-    // Helper types and function to replicate fb_encode_generic from hcall.c
-    enum CParam<'a> {
-        Int(i32),
-        Str(&'a str),
-        ULong(u64),
-        VecBytes(&'a [u8]),
-    }
-
-    fn align4(x: usize) -> usize {
-        (x + 3) & !3
-    }
-    fn align2(x: usize) -> usize {
-        (x + 1) & !1
-    }
-    /// Smallest value >= x that is congruent to 4 mod 8.
-    /// Ensures u64 field at (result + 4) is 8-byte aligned.
-    fn align8_off4(x: usize) -> usize {
-        ((x + 3) & !7) | 4
-    }
-
-    fn ew16(buf: &mut [u8], pos: usize, val: u16) {
-        buf[pos] = val as u8;
-        buf[pos + 1] = (val >> 8) as u8;
-    }
-    fn ew32(buf: &mut [u8], pos: usize, val: u32) {
-        buf[pos] = val as u8;
-        buf[pos + 1] = (val >> 8) as u8;
-        buf[pos + 2] = (val >> 16) as u8;
-        buf[pos + 3] = (val >> 24) as u8;
-    }
-    fn ew64(buf: &mut [u8], pos: usize, val: u64) {
-        for i in 0..8 {
-            buf[pos + i] = (val >> (i * 8)) as u8;
-        }
-    }
-
-    fn build_c_generic_fb(name: &str, call_type: u8, ret_type: u8, params: &[CParam]) -> Vec<u8> {
-        let nlen = name.len();
-        let np = params.len();
-
-        const PM_VT_SZ: usize = 8;
-        const PM_TBL_SZ: usize = 12;
-        const VW_SCALAR_VT_SZ: usize = 6;
-        const VW_INT_TBL_SZ: usize = 8;
-        const VW_ULONG_TBL_SZ: usize = 12;
-        const VW_REF_TBL_SZ: usize = 8;
-
-        struct PLay {
-            pvt: usize,
-            ptbl: usize,
-            vvt: usize,
-            vtbl: usize,
-            vdata: usize,
-            vvtsz: usize,
-            vtblsz: usize,
-        }
-
-        let mut pos: usize = 36;
-        let pvec = if np > 0 {
-            let v = align4(pos);
-            pos = v + 4 + np * 4;
-            v
-        } else {
-            0
-        };
-
-        let mut pl: Vec<PLay> = Vec::new();
-        for param in params.iter().take(np) {
-            let pvt = align2(pos);
-            let ptbl = align4(pvt + PM_VT_SZ);
-            // A byte vector is an hlexternalbytes: its length, laid out
-            // like a ulong; the bytes follow the FlatBuffer.
-            let (vvtsz, vtblsz) = match param {
-                CParam::Int(_) => (VW_SCALAR_VT_SZ, VW_INT_TBL_SZ),
-                CParam::ULong(_) | CParam::VecBytes(_) => (VW_SCALAR_VT_SZ, VW_ULONG_TBL_SZ),
-                CParam::Str(_) => (VW_SCALAR_VT_SZ, VW_REF_TBL_SZ),
-            };
-            let vvt = align2(ptbl + PM_TBL_SZ);
-            let vtbl = match param {
-                CParam::ULong(_) | CParam::VecBytes(_) => align8_off4(vvt + vvtsz),
-                _ => align4(vvt + vvtsz),
-            };
-            pos = vtbl + vtblsz;
-            pl.push(PLay {
-                pvt,
-                ptbl,
-                vvt,
-                vtbl,
-                vdata: 0,
-                vvtsz,
-                vtblsz,
-            });
-        }
-
-        // Strings
-        for (i, param) in params.iter().enumerate().take(np) {
-            if let CParam::Str(s) = param {
-                pl[i].vdata = align4(pos);
-                pos = pl[i].vdata + 4 + align4(s.len() + 1);
-            }
-        }
-
-        let fnpos = align4(pos);
-        pos = fnpos + 4 + align4(nlen + 1);
-        let total = pos;
-
-        let mut buf = vec![0u8; total];
-
-        // Size prefix
-        ew32(&mut buf, 0, (total - 4) as u32);
-        // Root offset
-        ew32(&mut buf, 4, 16);
-
-        // Root vtable at 8
-        ew16(&mut buf, 8, 12);
-        ew16(&mut buf, 10, 16);
-        ew16(&mut buf, 12, 4); // VT+4: function_name
-        ew16(&mut buf, 14, if np > 0 { 8 } else { 0 }); // VT+6: parameters
-        ew16(&mut buf, 16, 12); // VT+8: function_call_type
-        ew16(&mut buf, 18, 13); // VT+10: expected_return_type
-
-        // Root table at 20
-        ew32(&mut buf, 20, 12); // soffset → vtable at 8
-        ew32(&mut buf, 24, (fnpos - 24) as u32); // func name uoffset
-        if np > 0 {
-            ew32(&mut buf, 28, (pvec - 28) as u32); // params vector uoffset
-        }
-        buf[32] = call_type;
-        buf[33] = ret_type;
-
-        // Params vector
-        if np > 0 {
-            ew32(&mut buf, pvec, np as u32);
-            for (i, layout) in pl.iter().enumerate().take(np) {
-                let ep = pvec + 4 + i * 4;
-                ew32(&mut buf, ep, (layout.ptbl - ep) as u32);
-            }
-        }
-
-        // Each parameter
-        for (param, layout) in params.iter().zip(pl.iter()).take(np) {
-            // Parameter vtable
-            ew16(&mut buf, layout.pvt, PM_VT_SZ as u16);
-            ew16(&mut buf, layout.pvt + 2, PM_TBL_SZ as u16);
-            ew16(&mut buf, layout.pvt + 4, 4);
-            ew16(&mut buf, layout.pvt + 6, 8);
-
-            // Parameter table
-            ew32(&mut buf, layout.ptbl, (layout.ptbl - layout.pvt) as u32);
-            let pv_type = match param {
-                CParam::Int(_) => 1u8,       // HL_PV_HLINT
-                CParam::ULong(_) => 4u8,     // HL_PV_HLULONG (was incorrectly 5=hlfloat!)
-                CParam::Str(_) => 7u8,       // HL_PV_HLSTRING
-                CParam::VecBytes(_) => 10u8, // HL_PV_HLEXTERNALBYTES
-            };
-            buf[layout.ptbl + 4] = pv_type;
-            ew32(
-                &mut buf,
-                layout.ptbl + 8,
-                (layout.vtbl - (layout.ptbl + 8)) as u32,
-            );
-
-            // Value vtable
-            ew16(&mut buf, layout.vvt, layout.vvtsz as u16);
-            ew16(&mut buf, layout.vvt + 2, layout.vtblsz as u16);
-            ew16(&mut buf, layout.vvt + 4, 4);
-
-            // Value table
-            ew32(&mut buf, layout.vtbl, (layout.vtbl - layout.vvt) as u32);
-
-            match param {
-                CParam::Int(v) => {
-                    ew32(&mut buf, layout.vtbl + 4, *v as u32);
-                }
-                CParam::ULong(v) => {
-                    ew64(&mut buf, layout.vtbl + 4, *v);
-                }
-                CParam::Str(s) => {
-                    ew32(
-                        &mut buf,
-                        layout.vtbl + 4,
-                        (layout.vdata - (layout.vtbl + 4)) as u32,
-                    );
-                    ew32(&mut buf, layout.vdata, s.len() as u32);
-                    buf[layout.vdata + 4..layout.vdata + 4 + s.len()].copy_from_slice(s.as_bytes());
-                }
-                CParam::VecBytes(v) => {
-                    ew64(&mut buf, layout.vtbl + 4, v.len() as u64);
-                }
-            }
-        }
-
-        // Function name string
-        ew32(&mut buf, fnpos, nlen as u32);
-        buf[fnpos + 4..fnpos + 4 + nlen].copy_from_slice(name.as_bytes());
-
-        // The byte values, in parameter order
-        for param in params {
-            if let CParam::VecBytes(v) = param {
-                buf.extend_from_slice(v);
-            }
-        }
-
-        buf
-    }
-
-    /// The bytes after a C-encoded FunctionCall, handed to the decoder the
-    /// way the host's transport does.
-    struct CExternals<'a>(&'a [u8]);
-
-    impl hyperlight_common::flatbuffer_wrappers::ExternalValueSource for CExternals<'_> {
-        fn take_bytes(&mut self, length: usize) -> anyhow::Result<Vec<u8>> {
-            anyhow::ensure!(length <= self.0.len(), "external bytes cut short");
-            let (value, rest) = self.0.split_at(length);
-            self.0 = rest;
-            Ok(value.to_vec())
-        }
-
-        fn take_chunks(&mut self, length: usize) -> anyhow::Result<Vec<bytes::Bytes>> {
-            Ok(vec![self.take_bytes(length)?.into()])
-        }
-
-        fn finish(&mut self) -> anyhow::Result<()> {
-            anyhow::ensure!(self.0.is_empty(), "unused external bytes");
-            Ok(())
-        }
-    }
-
-    /// Decode what the C encoder produced: the size-prefixed FlatBuffer,
-    /// then the bytes of its VecBytes parameters.
-    fn decode_c_call(
-        payload: &[u8],
-    ) -> anyhow::Result<hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall> {
-        let fb_len = 4 + u32::from_le_bytes(payload[..4].try_into()?) as usize;
-        let (control, externals) = payload.split_at(fb_len);
-        hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall::decode(
-            control,
-            &mut CExternals(externals),
-        )
-    }
-
-    /// Byte parameters travel after the FlatBuffer and come back intact,
-    /// in order, around the other parameters.
-    #[test]
-    fn flatbuffer_generic_encoder_external_bytes() {
-        use hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue;
-
-        let payload = build_c_generic_fb(
-            "HostCall",
-            2,
-            9,
-            &[
-                CParam::VecBytes(b"first"),
-                CParam::Str("name"),
-                CParam::VecBytes(&[]),
-                CParam::VecBytes(b"second"),
-            ],
-        );
-        let call = decode_c_call(&payload).unwrap();
-        assert_eq!(call.function_name, "HostCall");
-        assert_eq!(
-            call.parameters.unwrap(),
-            vec![
-                ParameterValue::VecBytes(b"first".to_vec()),
-                ParameterValue::String("name".into()),
-                ParameterValue::VecBytes(Vec::new()),
-                ParameterValue::VecBytes(b"second".to_vec()),
-            ]
-        );
-    }
-
-    /// Roundtrip test for fs_read_bytes(mount_idx=0, path="test.txt", offset=0, len=32768)
-    /// which uses u64 parameters.
-    #[test]
-    fn flatbuffer_generic_encoder_roundtrip_ulong() {
-        let c_bytes = build_c_generic_fb(
-            "fs_read_bytes",
-            2, // HL_FCT_HOST
-            9, // HL_RT_VECBYTES
-            &[
-                CParam::Int(0),
-                CParam::Str("test.txt"),
-                CParam::ULong(0),
-                CParam::ULong(32768),
-            ],
-        );
-
-        eprintln!("C-encoded fs_read_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let c_parsed = decode_c_call(&c_bytes);
-        assert!(
-            c_parsed.is_ok(),
-            "C-encoded FunctionCall should parse: {:?}",
-            c_parsed.err()
-        );
-        let c_parsed = c_parsed.unwrap();
-        assert_eq!(c_parsed.function_name, "fs_read_bytes");
-        assert_eq!(c_parsed.parameters.as_ref().unwrap().len(), 4);
-    }
-
-    /// Verify that the C encoder's ULong discriminant matches HL_PV_HLULONG=4
-    /// (not 5=hlfloat) and that 8-byte alignment is respected.
-    #[test]
-    fn c_encoder_ulong_alignment_check() {
-        // First, fix the discriminant and test with type=4 (the REAL HL_PV_HLULONG)
-        let c_bytes = build_c_generic_fb(
-            "fs_write_bytes",
-            2, // HL_FCT_HOST
-            0, // HL_RT_INT
-            &[
-                CParam::Int(0),
-                CParam::Str("written.txt"),
-                CParam::ULong(0),
-                CParam::Int(0),
-                CParam::VecBytes(&[]),
-            ],
-        );
-
-        eprintln!("C-encoded fs_write_bytes ({} bytes):", c_bytes.len());
-        for (i, chunk) in c_bytes.chunks(16).enumerate() {
-            eprint!("  {:04x}:", i * 16);
-            for b in chunk {
-                eprint!(" {:02x}", b);
-            }
-            eprintln!();
-        }
-
-        let result = decode_c_call(&c_bytes);
-        match &result {
-            Ok(fc) => eprintln!("PARSED: name={}", fc.function_name),
-            Err(e) => eprintln!("FAILED: {:?}", e),
-        }
-        assert!(result.is_ok(), "Should parse: {:?}", result.err());
     }
 
     #[test]

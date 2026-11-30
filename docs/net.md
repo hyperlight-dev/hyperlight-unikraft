@@ -80,7 +80,7 @@ All functions return negative `-errno` values on error.
 ## Limits
 
 - **Max sockets:** 1024 open sockets per sandbox (host-enforced).
-- **Transfer size:** 69,620 bytes per `write` / `sendmsg` call, the most one host call carries, and 69,593 per `recvfrom` (its reply also carries the source address); a longer write returns a short count and the caller's loop continues. The guest takes the figure from the virtqueue pool sizes the host chose.
+- **Transfer size:** 69,616 bytes per `write` / `sendmsg` call, the most one host call carries, and 69,589 per `recvfrom` (its reply also carries the source address); a longer write returns a short count and the caller's loop continues. The guest takes the figure from the virtqueue pool sizes the host chose.
 - **Protocols:** `AF_INET`/`AF_INET6` with `SOCK_STREAM`/`SOCK_DGRAM` reach the host. No raw sockets. `AF_UNIX` exists only inside the guest (`socketpair`, which asyncio's event loop needs), served by the kernel itself.
 
 ## Network policy
@@ -172,6 +172,31 @@ let mut guest = SandboxBuilder::from_initrd(rootfs)
 Listen ports need no outbound policy: without `.network(...)`, the guest may serve on them and reach nothing, as under an allow list that lists nothing — what a TCP server that only answers requests needs (its replies go over the accepted connections).  A UDP service cannot answer so: each reply is a `sendto()` to the client, an outbound destination like any other, so it needs a policy that allows its clients.
 
 Without `ListenPorts`, every bind but an ephemeral one is refused with `EACCES`, a bind that only picks a source port for an outbound connection (`source_address`, `Dialer.LocalAddr`) included: a guest given a policy and no ports can serve only on a port the host picks.  Ephemeral binds (port 0 — "assign any port") are always allowed.  `ListenPorts::all()` permits every port, and `with_range(8000..=8010)` a range; on the command line these are `--port all` and `--port 8000-8010`, next to `--port 80`.  `all` is for an embedder whose own boundary already scopes what the guest exposes, such as a container runtime, where the guest binds inside the container's network namespace the way any container process does.
+
+### Listen redirect
+
+A guest's listener is a host socket, bound where the guest asks: a guest that binds `0.0.0.0` is reachable on every host interface, and a restored guest binds the port it had when the snapshot was taken, which another sandbox restored from it, or another process, may hold by then.  An embedder that runs many sandboxes and puts its own front end before each binds their listeners itself, with `SandboxBuilder::redirect_listeners`:
+
+```rust,no_run
+use std::net::Ipv4Addr;
+use hyperlight_unikraft::{ListenPorts, SandboxBuilder};
+
+let mut guest = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    .listen_ports(ListenPorts::from_ports([8080]))
+    .redirect_listeners(Ipv4Addr::LOCALHOST)
+    .boot()?;
+guest.submit("import socket; s = socket.socket(); s.bind(('0.0.0.0', 8080)); s.listen(); s.accept()")?;
+let addr = guest.listen_addr(8080); // Some(127.0.0.1:<a port the host picked>)
+# Ok::<(), hyperlight_unikraft::Error>(())
+```
+
+Whatever address and port a guest's TCP listener asks for, its host socket is bound at the redirect address, on a port the host picks.  `AppSandbox::listen_addr(port)` gives where the host listens for the guest's `port` (`None` until the guest listens on it), and the guest still sees the address it bound, through `getsockname()`, for the listener and the connections it accepts (with the address a connection arrived on where the guest bound the unspecified address).  `ListenPorts` still decides which ports the guest may bind.  A restore binds the listeners again through the redirect, on new ports, so every sandbox restored from one snapshot listens on a port of its own, and a port taken on the host is no obstacle; `listen_addr` gives the new address once `restore` returns.
+
+The host cannot tell a listener from a client choosing its source address until the socket listens or connects, so a stream socket bound to a port of the guest's choosing is bound on the host at its `listen` (at the redirect address) or its `connect` (where the guest asked), so an error the host would have given a client at its bind, such as `EADDRNOTAVAIL`, comes at its connect.  Two of the guest's sockets cannot be bound to one guest port (`EADDRINUSE`), whatever their addresses or `SO_REUSEPORT`, since the port names the listener.  A socket bound to port 0 is how a server asks for any port, and it may ask which before it listens, so it is bound at the redirect address at once; the guest is told the port the host picked, and `listen_addr` knows the listener by it.  A restore binds such a listener to port 0 again, so it is given another port, as without a redirect; a connect from such a socket comes from the redirect address.  A socket that listens without a bind is bound at `listen`, the same way.  Datagram sockets are bound where the guest asks.
+
+An IPv4 redirect address serves the guest's IPv6 sockets as its IPv4-mapped form (`::ffff:127.0.0.1`, which a socket with `IPV6_V6ONLY` cannot bind), and `listen_addr` gives it as IPv4.  An IPv6 address serves IPv4 sockets only if it has an IPv4 counterpart: IPv4-mapped, `::1` (as `127.0.0.1`) or `::` (as `0.0.0.0`); otherwise their `listen` fails with `EAFNOSUPPORT`.
+
+Without a redirect, `listen_addr(port)` gives the address of the guest's listener on `port` too: the one the guest bound.
 
 ### Resolver configuration
 

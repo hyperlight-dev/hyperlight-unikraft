@@ -6,7 +6,7 @@
 //! parsers the network policy reads guest and resolver messages with.
 //! Behind the `fuzzing` feature, and not a stable API.
 //!
-//! A guest's host call reaches Hyperlight as a FlatBuffer, which
+//! A guest's host call reaches Hyperlight as a Postcard message, which
 //! hyperlight-common decodes (and Hyperlight's own fuzz targets fuzz) into
 //! the function's name and a list of [`ParameterValue`]s.  Hyperlight
 //! then looks the function up by name and converts the list to the

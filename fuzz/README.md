@@ -21,7 +21,7 @@ cargo +nightly-2026-09-22 fuzz fmt --debug-assertions fuzz_hostfs fuzz/artifacts
 
 ## How a call is made
 
-A guest's host call reaches Hyperlight as a FlatBuffer, which hyperlight-common decodes into a function name and a list of parameter values ([Hyperlight's own fuzz targets](https://github.com/hyperlight-dev/hyperlight/tree/main/fuzz) fuzz that decoding). Hyperlight then finds the function by name and converts the list to its parameter types, refusing a list of the wrong length or types before the function runs. The targets start from that list: the library's `fuzzing` module (behind the `fuzzing` feature, and not a stable API) registers the host functions as a sandbox does and calls them as Hyperlight does, with no VM.
+A guest's host call reaches Hyperlight as a Postcard message, which hyperlight-common decodes into a function name and a list of parameter values ([Hyperlight's own fuzz targets](https://github.com/hyperlight-dev/hyperlight/tree/main/fuzz) fuzz that decoding). Hyperlight then finds the function by name and converts the list to its parameter types, refusing a list of the wrong length or types before the function runs. The targets start from that list: the library's `fuzzing` module (behind the `fuzzing` feature, and not a stable API) registers the host functions as a sandbox does and calls them as Hyperlight does, with no VM.
 
 `fuzz_hostfs` and `fuzz_hostnet` also make calls of any shape: a host function, or another name, with any parameter values. Such a call must fail exactly when its arguments are not of the function's types, and when it does not, its reply must be well formed.
 
