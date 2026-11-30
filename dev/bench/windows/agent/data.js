@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796065754932,
+  "lastUpdate": 1796080978774,
   "repoUrl": "https://github.com/hyperlight-dev/hyperlight-unikraft",
   "entries": {
     "agent benchmarks": [
@@ -15677,6 +15677,190 @@ window.BENCHMARK_DATA = {
           {
             "name": "rss/hello",
             "value": 33,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/mount",
+            "value": 36,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/stdlib",
+            "value": 37,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "115794254+NopeCharon@users.noreply.github.com",
+            "name": "Asish",
+            "username": "NopeCharon"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "edb0513e7fe5e94c621f1f2c82752c3babea39cf",
+          "message": "fuzz: fuzz the host functions a guest calls (#289)\n\nAdd libfuzzer harnesses for the host functions a guest calls (hostfs, hostnet, dns), plus a non-gating fuzz CI workflow. Raw calls are validated as their typed form, and false failures from errno handling and the cap-std /proc fd cache are fixed.",
+          "timestamp": "2026-11-30T16:00:56-07:00",
+          "tree_id": "1a6121829f060d56f05840f20fcf1e9ab224f215",
+          "url": "https://github.com/hyperlight-dev/hyperlight-unikraft/commit/edb0513e7fe5e94c621f1f2c82752c3babea39cf"
+        },
+        "date": 1796080975640,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cold/compute",
+            "value": 13502.38,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/hello",
+            "value": 13469.646,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/mount",
+            "value": 13501.217,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/stdlib",
+            "value": 13510.662,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/compute",
+            "value": 247.116,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/hello",
+            "value": 221.696,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/mount",
+            "value": 246.796,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/stdlib",
+            "value": 276.257,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/compute",
+            "value": 71.725,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/hello",
+            "value": 60.337,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/mount",
+            "value": 66.732,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/stdlib",
+            "value": 88.684,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/compute",
+            "value": 52.304,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/hello",
+            "value": 52.25,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/mount",
+            "value": 56.979,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/stdlib",
+            "value": 52.632,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/compute",
+            "value": 2.864,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/hello",
+            "value": 0.482,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/mount",
+            "value": 3.231,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/stdlib",
+            "value": 11.428,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/compute",
+            "value": 85.001,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/hello",
+            "value": 72.322,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/mount",
+            "value": 80.688,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/stdlib",
+            "value": 108.293,
+            "unit": "ms"
+          },
+          {
+            "name": "snapshot-size/compute",
+            "value": 838.5,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/hello",
+            "value": 838.5,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/mount",
+            "value": 838.5,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/stdlib",
+            "value": 838.5,
+            "unit": "MiB"
+          },
+          {
+            "name": "rss/compute",
+            "value": 34,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/hello",
+            "value": 32,
             "unit": "MB"
           },
           {
