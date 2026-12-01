@@ -1220,25 +1220,6 @@ async fn python_stderr_apart_from_stdout() {
     assert_eq!(sandbox.drain_output(), format!("True {terminal}\na\nb\n"));
 }
 
-/// A host without `HostWriteErr` gets standard error through `HostWrite`,
-/// all of it, as before the stream had its own.
-#[tokio::test]
-async fn python_stderr_reaches_a_host_without_host_write_err() {
-    let rootfs = require_rootfs("python");
-    let mut sandbox = SandboxBuilder::from_initrd(rootfs)
-        .scratch_mb(256)
-        .without_host_write_err()
-        .boot()
-        .unwrap();
-    sandbox
-        .run("import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.stderr.write('e' * 10000 + '\\n')\nsys.stderr.flush()\nprint('out again')").await
-        .unwrap();
-    assert_eq!(
-        sandbox.drain_output(),
-        format!("out\nerr\n{}\nout again\n", "e".repeat(10000))
-    );
-}
-
 /// What a call leaves in Python's buffers reaches the host when the call
 /// ends: output with no newline, bytes through `sys.stdout.buffer`, the
 /// original `sys.__stdout__` once `sys.stdout` is replaced, and what was

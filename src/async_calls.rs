@@ -62,7 +62,6 @@ impl Drop for CancelCleanup {
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub negotiated: bool,
-    pub interrupt_supported: bool,
     next_id: u64,
     outstanding: HashMap<u64, AbortHandle>,
     queued: Vec<(u64, Operation)>,

@@ -215,6 +215,39 @@ mod tests {
     use ParameterValue::{Int, String as Text, VecBytes};
 
     #[test]
+    fn incompatible_async_initialization_cannot_enable_submissions() {
+        let config = crate::GuestConfig::new(
+            String::new(),
+            Some(64 * crate::MIB),
+            0,
+            0,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let mut calls = HostCalls::new(&[], None, None).unwrap();
+        config.register(&mut calls).unwrap();
+        assert!(
+            calls
+                .call("AsyncHostCallInit", vec![ParameterValue::ULong(0)])
+                .is_err()
+        );
+        assert!(
+            config
+                .async_inbox
+                .lock()
+                .unwrap()
+                .check_capacity(1)
+                .is_err()
+        );
+        calls
+            .call("AsyncHostCallInit", vec![ParameterValue::ULong(1)])
+            .unwrap();
+        assert!(config.async_inbox.lock().unwrap().check_capacity(1).is_ok());
+    }
+
+    #[test]
     fn network_wait_drives_readiness_and_reset_cancels_pending_work() {
         let calls = HostCalls::new(&[], Some(NetworkPolicy::AllowAll), None).unwrap();
         let ReturnValue::Int(fd) = calls

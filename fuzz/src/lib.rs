@@ -116,10 +116,6 @@ impl RawCall {
                     "{name}: called with {types:?}, which it does not take"
                 );
                 match name.as_str() {
-                    "AsyncHostSocketVersion" | "AsyncHostSocketControlVersion" => {
-                        assert_eq!(reply, ReturnValue::ULong(1));
-                        None
-                    }
                     "net_wait_async" | "net_connect_async" | "net_send_async"
                     | "net_sendto_async" => {
                         let reply = bytes(&name, reply);
@@ -167,16 +163,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_calls_validate_capabilities_and_normalize_async_errors() {
+    fn raw_calls_normalize_async_errors() {
         let calls = HostCalls::new(&[], None, None).unwrap();
-        assert!(
-            RawCall {
-                function: Err("AsyncHostSocketVersion".into()),
-                args: vec![],
-            }
-            .call(&calls)
-            .is_none()
-        );
         let (name, _, reply) = RawCall {
             function: Err("net_send_async".into()),
             args: vec![ParameterValue::Int(-1), ParameterValue::VecBytes(vec![])],

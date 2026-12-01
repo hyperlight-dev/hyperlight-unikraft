@@ -28,8 +28,8 @@ A guest's host call reaches Hyperlight as a Postcard message, which hyperlight-c
 The scripted filesystem backend returns immediately ready futures so direct
 boot-path calls can complete without parking. The network harness owns a Tokio
 runtime and pending-call engine: waits drive queued readiness, and reset drops
-pending operations before closing sockets. Raw calls also validate socket
-capability replies and async reply tags; immediate async replies go through
+pending operations before closing sockets. Raw calls also validate async
+reply tags; immediate async replies go through
 the same policy and length checks as their synchronous counterparts.
 
 ## Targets

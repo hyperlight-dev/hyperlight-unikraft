@@ -1323,9 +1323,6 @@ pub(crate) struct GuestConfig {
     async_inbox: Arc<Mutex<async_calls::Inbox>>,
     batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
     halt_failed: std::sync::atomic::AtomicBool,
-    /// Whether to register `HostWriteErr`; off only to test a host
-    /// without it ([`SandboxBuilder::without_host_write_err`]).
-    host_write_err: bool,
     /// What those events add up to.
     guest: Mutex<Guest>,
     /// Where this sandbox's time goes (off unless asked for).
@@ -1377,7 +1374,6 @@ impl GuestConfig {
             async_inbox: Arc::default(),
             batch_filesystem: Mutex::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
-            host_write_err: true,
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
             env_version: std::sync::atomic::AtomicU64::new(next_env_version()),
@@ -1387,11 +1383,6 @@ impl GuestConfig {
     /// The embedder's host functions; set before [`register`](Self::register).
     fn with_host_functions(mut self, table: HostFunctionTable) -> Self {
         self.host_functions = table;
-        self
-    }
-
-    fn with_host_write_err(mut self, on: bool) -> Self {
-        self.host_write_err = on;
         self
     }
 
@@ -1541,11 +1532,7 @@ impl GuestConfig {
             move |msg: String| -> hyperlight_host::Result<i32> { write(msg.into_bytes()) },
         )?;
 
-        // Optional only so a test can stand in for a host without it, whose
-        // guest then sends standard error through HostWrite.
-        if self.host_write_err {
-            self.register_write(target, Stream::Err)?;
-        }
+        self.register_write(target, Stream::Err)?;
 
         let cmdline = self.cmdline.clone();
         let prof = self.profile.clone();
@@ -1805,23 +1792,19 @@ impl GuestConfig {
         )?;
         let inbox = self.async_inbox.clone();
         target.register_host_function(
-            "AsyncHostCallVersion",
-            move || -> hyperlight_host::Result<u64> {
+            "AsyncHostCallInit",
+            move |version: u64| -> hyperlight_host::Result<u64> {
+                if version != async_calls::VERSION {
+                    return Err(HyperlightError::Error(
+                        "incompatible async host-call ABI".into(),
+                    ));
+                }
                 inbox.lock().unwrap().negotiated = true;
                 Ok(async_calls::VERSION)
             },
         )?;
         let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
-        let console_version = u64::from(self.host_write_err);
-        target.register_host_function(
-            "AsyncHostConsoleVersion",
-            move || -> hyperlight_host::Result<u64> { Ok(console_version) },
-        )?;
-        target
-            .register_host_function("AsyncHostFsVersion", || -> hyperlight_host::Result<u64> {
-                Ok(1)
-            })?;
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
         let net = self
@@ -1845,14 +1828,6 @@ impl GuestConfig {
                     false,
                 )
                 .map_err(|error| HyperlightError::Error(error.to_string()))
-            },
-        )?;
-        let inbox = self.async_inbox.clone();
-        target.register_host_function(
-            "AsyncHostCallInterruptVersion",
-            move || -> hyperlight_host::Result<u64> {
-                inbox.lock().unwrap().interrupt_supported = true;
-                Ok(1)
             },
         )?;
         let events = self.events.clone();
@@ -2315,7 +2290,6 @@ fn assemble_sandbox(
     listen_ports: Option<ListenPorts>,
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
-    host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
 ) -> Result<(UninitializedSandbox, GuestConfig)> {
@@ -2392,7 +2366,6 @@ fn assemble_sandbox(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_host_write_err(host_write_err)
     .with_console(console);
 
     config.register(&mut usandbox)?;
@@ -2446,7 +2419,6 @@ pub struct SandboxBuilder {
     resolv_conf: Option<String>,
     host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
     profile: Option<bool>,
-    host_write_err: bool,
     output_limit: usize,
     echo_output: bool,
     console_terminal: bool,
@@ -2478,7 +2450,6 @@ impl SandboxBuilder {
             resolv_conf: None,
             host_functions: std::collections::BTreeMap::new(),
             profile: None,
-            host_write_err: true,
             output_limit: usize::MAX,
             echo_output: true,
             console_terminal: false,
@@ -2842,16 +2813,6 @@ impl SandboxBuilder {
         self
     }
 
-    /// Leave out the `HostWriteErr` host function, as an older or
-    /// third-party host does: the guest's standard error then reaches
-    /// `HostWrite`.  For testing that fallback, on a fresh boot: a snapshot
-    /// saved with `HostWriteErr` will not restore without it.
-    #[doc(hidden)]
-    pub fn without_host_write_err(mut self) -> Self {
-        self.host_write_err = false;
-        self
-    }
-
     /// Register the host functions, bring the guest to a running state, and
     /// return it as a [`AppSandbox`].
     ///
@@ -2875,7 +2836,6 @@ impl SandboxBuilder {
             resolv_conf,
             host_functions,
             profile,
-            host_write_err,
             output_limit,
             echo_output,
             console_terminal,
@@ -2917,7 +2877,6 @@ impl SandboxBuilder {
                     listen_ports,
                     listen_redirect,
                     host_functions,
-                    host_write_err,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
@@ -2971,7 +2930,6 @@ impl SandboxBuilder {
                     listen_ports,
                     listen_redirect,
                     host_functions,
-                    host_write_err,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
@@ -3220,10 +3178,9 @@ impl AppSandbox {
     }
 
     fn check_async_support(&self) -> Result<()> {
-        if !self.config.host_functions.is_empty() && {
-            let inbox = self.config.async_inbox.lock().unwrap();
-            !inbox.negotiated || !inbox.interrupt_supported
-        } {
+        if !self.config.host_functions.is_empty()
+            && !self.config.async_inbox.lock().unwrap().negotiated
+        {
             return Err(Error::AsyncHostCallsUnsupported);
         }
         Ok(())
@@ -3581,11 +3538,6 @@ impl AppSandbox {
     fn check_snapshot(&self) -> Result<()> {
         self.check_ready()?;
         self.ensure_running()?;
-        if self.async_calls.is_pending()
-            && !self.config.async_inbox.lock().unwrap().interrupt_supported
-        {
-            return Err(Error::AsyncHostCallsUnsupported);
-        }
         Ok(())
     }
 
@@ -3686,7 +3638,6 @@ impl AppSandbox {
             .halt_failed
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.config.async_inbox.lock().unwrap().negotiated = false;
-        self.config.async_inbox.lock().unwrap().interrupt_supported = false;
         self.config.forget();
         self.resume()?;
         self.check_async_support()?;
@@ -3804,7 +3755,6 @@ fn restore_snapshot(
     listen_ports: Option<ListenPorts>,
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
-    host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
 ) -> Result<(Sandbox, GuestConfig)> {
@@ -3821,7 +3771,6 @@ fn restore_snapshot(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_host_write_err(host_write_err)
     .with_console(console);
     let mut hf = HostFunctions::default();
     config.register(&mut hf)?;
@@ -3930,7 +3879,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
-    fn restore_discards_prepared_replies_and_checks_capability() {
+    fn restore_discards_prepared_replies() {
         use futures::{FutureExt, future::poll_fn};
         let rootfs =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
@@ -3951,16 +3900,6 @@ mod tests {
                 .unwrap(),
             async_calls::Wake::Calls
         );
-        app.config.async_inbox.lock().unwrap().interrupt_supported = false;
-        assert!(matches!(
-            app.snapshot(),
-            Err(Error::AsyncHostCallsUnsupported)
-        ));
-        assert!(matches!(
-            app.snapshot_with_scratch_mb(512),
-            Err(Error::AsyncHostCallsUnsupported)
-        ));
-        app.config.async_inbox.lock().unwrap().interrupt_supported = true;
         let snapshot = app.snapshot().unwrap();
         app.restore(snapshot).unwrap();
         tokio::runtime::Builder::new_current_thread()

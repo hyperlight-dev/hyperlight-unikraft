@@ -2096,15 +2096,6 @@ pub(crate) fn register(
     inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
 ) -> hyperlight_host::Result<()> {
     let net = net.clone();
-    target.register_host_function(
-        "AsyncHostSocketVersion",
-        || -> hyperlight_host::Result<u64> { Ok(1) },
-    )?;
-    target.register_host_function(
-        "AsyncHostSocketControlVersion",
-        || -> hyperlight_host::Result<u64> { Ok(1) },
-    )?;
-
     let n = net.clone();
     let pending = inbox.clone();
     let prof = profile.clone();

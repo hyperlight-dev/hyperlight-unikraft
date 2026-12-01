@@ -9,19 +9,19 @@ The public async driving APIs require Tokio time and I/O drivers (`enable_all()`
 on a manually built runtime). VM entries are still
 synchronous: an executor timeout cannot interrupt a CPU-bound guest entry.
 
-## Negotiation and submission
+## Initialization and submission
 
-At boot and on resume the kernel calls `AsyncHostCallVersion() -> u64`.
-Version 1 hosts record the handshake and answer 1. A missing function means
-no async support. A builder registering user functions rejects a kernel that
-does not negotiate version 1 and the interruption capability described below, before
-handing the sandbox to its caller.
+At boot and on resume a devfs-enabled kernel calls
+`AsyncHostCallInit(u64 version) -> u64` with version 1. The host validates the
+version before recording initialization and answers 1. A missing function or
+wrong version fails boot/resume; there is no older-host fallback.
+Initialization requires the complete current ABI: batching for user calls,
+filesystem, sockets and console, plus interruption of pending calls on restore.
+The former per-feature version probes are removed. A builder registering user
+functions rejects a kernel without this handshake before handing it to its caller.
 
-The kernel also calls `AsyncHostCallInterruptVersion() -> u64` at boot and resume.
-This lets the host record that the kernel supports interrupting pending calls on
-restore; the host answers 1. Interruption happens entirely in the guest, without
-a restore-dispatch host call. The base protocol and completion batch version
-remain 1.
+Restore interruption happens entirely in the guest, without a restore-dispatch
+host call. The completion batch version remains 1.
 
 `HostCall(name, args)` retains its existing reply:
 
@@ -131,7 +131,7 @@ existing transport-only path and do not submit or replay a report.
 Typed `net_connect_async`, `net_send_async`, and `net_sendto_async` submissions
 share this queue. This can interleave guest threads where a static-policy
 network operation previously completed without a scheduler switch.
-`net_wait_async` also batches when `AsyncHostSocketControlVersion` is negotiated.
+`net_wait_async` also uses the shared batch path.
 The worker checks its mutation generation before parking on a zero/no-interests
 reply, preventing a lost wakeup when other guest threads run during submission.
 
@@ -193,8 +193,7 @@ This extension does not make the low-level `hl_hcall_*` transport parkable:
 
 ### Filesystem operations
 
-`AsyncHostFsVersion() -> u64` negotiates version 1. During normal execution,
-all `fs_*` operations use the same bounded submission queue, pending IDs and
+During normal execution, all `fs_*` operations use the same bounded submission queue, pending IDs and
 completion batches as asynchronous application calls. The batch record expects
 `VecBytes`: its completion is a success tag followed by the existing filesystem
 body (a little-endian i32 for integer replies). The guest strips the tag before
@@ -317,8 +316,8 @@ libraries may independently retry interrupted operations. The kernel's readiness
 waiter retries its idempotent wait after interruption, using the restored sockets;
 it never replays a send or connect. Timers and resource restoration remain separate.
 
-Updated kernels and snapshot contract 13 require fresh snapshots. User handler
-registration rejects kernels without interruption-capability negotiation. This
+Updated kernels and snapshot contract 14 require fresh snapshots. User handler
+registration rejects kernels without the complete async ABI handshake. This
 change needs no additional rootfs rebuild beyond the existing Python GIL fix.
 
 ## Migration
@@ -405,8 +404,8 @@ warm-cache and manual snapshots, preserving network-enabled warm-up.
 
 ## Typed networking calls
 
-`AsyncHostSocketVersion() -> u64` negotiates version 1 for the remaining
-socket operations: `net_socket`, `net_bind`, `net_listen`, `net_accept`,
+The remaining socket operations use the same mandatory ABI:
+`net_socket`, `net_bind`, `net_listen`, `net_accept`,
 `net_recvfrom`, `net_shutdown`, `net_disconnect`, `net_getpeername`,
 `net_getsockname`, `net_getsockopt` and `net_setsockopt`. Normal guest callers
 queue and park through the shared infrastructure, including halt-return
@@ -423,8 +422,7 @@ host cleanup ownership to the guest's socket object. Snapshot capture leaves
 source work alone; restore interrupts pending socket operations without replay.
 Already performed sends, receives and socket mutations are not rolled back.
 
-`AsyncHostSocketControlVersion() -> u64` negotiates version 1 for close, probes
-and readiness-wait batching. Close removes guest bookkeeping before parking.
+Close, probes and readiness waits also batch. Close removes guest bookkeeping before parking.
 If its caller is interrupted or terminated before submission, the kernel flushes
 the close first; host cancellation cleanup releases the descriptor even if the
 close future was never polled. Restore cannot resurrect that guest socket.
@@ -453,7 +451,7 @@ The generic console and TTY libraries are unchanged. Kernel console read/write
 and logging callbacks (including legacy console device I/O) remain immediate;
 normal POSIX stream operations and runtime terminal queries opt into batching.
 
-`AsyncHostConsoleVersion() -> u64` negotiates version 1. Normal `HostWrite` and
+Normal `HostWrite` and
 `HostWriteErr` calls submit owned chunks small enough for the batch envelope.
 Their replies contain tag 0 and a little-endian i32 byte count. Output futures
 are sequenced in submission order across both streams; bounded capture runs on
@@ -480,12 +478,16 @@ stdin backend or change the console's existing EOF/poll semantics.
 Output after `submit()` or a timer step may still be pending. A
 `Yield::Blocked { until: None }` means no guest timer, not that all I/O has
 completed; drive to an application marker or `CallDone`, not a fixed step count.
-Boot, emergency diagnostics and the legacy no-`HostWriteErr` test
-configuration keep immediate console paths.
+Boot and emergency diagnostics keep immediate console paths. `HostWriteErr` is
+required; stderr is never redirected to stdout for an older host. Normal
+stream failures propagate. Emergency console callbacks retain DebugPrint
+when the transport is unavailable or cannot send their diagnostics.
 
-The kernel negotiates async support before starting the workload, including
+The kernel initializes async support before starting the workload, including
 driverless entry binaries that can wait on networking before the first idle.
-It negotiates again with the restoring host on resume.
+It initializes again with the restoring host on resume. Non-devfs kernels
+retain their immediate I/O implementation; this is a build configuration,
+not older-host compatibility.
 
 The kernel uses `net_connect_async`, `net_send_async`, and `net_sendto_async` for operations that
 may need a fresh block-list DNS check. These carry the same arguments as their

@@ -39,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   no per-function batching capability list is needed. Terminal detection and
   runtime host entropy also batch, and cancellation IDs travel with submissions
   or yields rather than making individual host calls. Submission envelope
-  version 2 and snapshot contract 13 require matching host/kernel builds and
+  version 2 and snapshot contract 14 require matching host/kernel builds and
   fresh snapshots. Kernel control/logging and
   entropy seeding remain immediate. Network connect/send submissions may now schedule other
   guest threads. Idle batches and yield reports now return as guest-call results,
@@ -47,6 +47,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   modifying Hyperlight. Guest-assigned IDs preserve cancellation and restore
   ownership; ready results return through the completion batch. Capacity flushes
   remain separate and can resume immediate network results in the same VM entry.
+- A single mandatory `AsyncHostCallInit` handshake replaces optional per-feature
+  probes and older-host fallbacks. Stderr requires `HostWriteErr` rather than
+  redirecting to stdout. Boot, emergency diagnostics and non-parkable contexts
+  keep their required immediate paths.
 - **Breaking:** `FsBackend` methods return `FsFuture` boxed `Send` futures,
   awaited directly by the async driver. Only local-directory mounts offload
   blocking I/O to Tokio. Filesystem calls use the shared submission/completion
