@@ -358,7 +358,7 @@ fn run(ops: Vec<Op>) {
 fn step(calls: &HostCalls, guest: &mut Guest, op: Op) {
     match op {
         Op::Wait => {
-            calls.net_wait(Duration::ZERO);
+            calls.net_wait(Duration::ZERO).unwrap();
         }
         Op::Reset => {
             calls.net_reset();

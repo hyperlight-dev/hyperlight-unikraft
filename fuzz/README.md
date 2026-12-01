@@ -25,6 +25,13 @@ A guest's host call reaches Hyperlight as a Postcard message, which hyperlight-c
 
 `fuzz_hostfs` and `fuzz_hostnet` also make calls of any shape: a host function, or another name, with any parameter values. Such a call must fail exactly when its arguments are not of the function's types, and when it does not, it is checked as the target's own calls are.
 
+The scripted filesystem backend returns immediately ready futures so direct
+boot-path calls can complete without parking. The network harness owns a Tokio
+runtime and pending-call engine: waits drive queued readiness, and reset drops
+pending operations before closing sockets. Raw calls also validate socket
+capability replies and async reply tags; immediate async replies go through
+the same policy and length checks as their synchronous counterparts.
+
 ## Targets
 
 ### `fuzz_hostfs`
