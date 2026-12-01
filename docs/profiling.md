@@ -27,9 +27,16 @@ host Yield                                      3       0.001        0.3        
 | `guest` | The entry's time outside host functions: the guest running, plus the VM exits and entries themselves. |
 | `host functions` | The entry's time inside host functions. |
 | `host NAME` | Each host function hluk registers, across all entries. |
+| `halt submissions` | Preparing returned batches after the guest halted, outside the VM entry; not a host-call exit. |
 | `restore: hyperlight` | Hyperlight's own restore, before the `resume` entry. |
 | `boot: …` | A cold boot (`evolve`), or a sandbox started from a snapshot. |
 
 From the library, `AppSandbox::profile()` gives the report (`report()`) and a way to start over after a warm-up (`reset()`). Off, the profiler costs one atomic load per entry and host function.
+
+The `exits` column counts instrumented host calls, not every hypervisor exit:
+it excludes the final halt, page faults and other hypervisor handling.
+Normal idle submission/yield now travels in the guest-call return value, so a
+warmed-up call can show `0.0` host-call exits while still halting once.
+The example above illustrates the report layout, not current exit counts.
 
 The profile is host-side: it tells guest time from host time, and counts exits, but not what the guest spent its time on. For that, Unikraft's tracepoints (`UK_TRACEPOINT`, `CONFIG_LIBUKDEBUG_TRACEPOINTS`) or sampling the guest with `perf kvm --guest` against `kernel/.build/elfloader_hyperlight-<arch>.dbg` are the tools.

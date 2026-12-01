@@ -51,20 +51,25 @@ async fn snapshots(port: u16) -> (AppSandbox, Arc<Snapshot>, Arc<Snapshot>) {
     .await;
 
     sandbox
-        .submit(format!(
+        .run(format!(
             "import socket
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('0.0.0.0', {port}))
-s.listen(1)
-c, _ = s.accept()
+s.listen(1)"
+        ))
+        .await
+        .unwrap();
+    sandbox
+        .submit(
+            "c, _ = s.accept()
 s.close()
 print('waiting', flush=True)
 c.recv(1)
 while True:
     pass
-"
-        ))
+",
+        )
         .unwrap();
     let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let started = Instant::now();

@@ -228,12 +228,13 @@ fn restore_child() {
     };
     // Interruption needs neither a handler invocation nor an async runtime.
     let mut sandbox = builder.boot().unwrap();
-    assert!(sandbox.drain_output().contains("interrupted"));
+    // The diagnostic printed after interruption uses an ordinary output future.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    assert_eq!(runtime.block_on(sandbox.step()).unwrap(), Yield::CallDone);
+    runtime.block_on(finish(&mut sandbox));
+    assert!(sandbox.drain_output().contains("interrupted"));
     sandbox.snapshot().unwrap();
 }
 
@@ -260,7 +261,6 @@ for t in threads: t.start()
 for t in threads: t.join()
 assert sorted(results) == list(range(130)), results
 os.close(fd)
-print("all interrupted")
 "#,
         common::RAW_HOST_CALL
     );
@@ -270,7 +270,6 @@ print("all interrupted")
         sandbox.profile().reset();
         sandbox.restore(snapshot.clone()).unwrap();
         finish(&mut sandbox).await;
-        assert!(sandbox.drain_output().contains("all interrupted"));
         let report = sandbox.profile().report();
         assert!(!report.contains("entry step_async "), "{report}");
         assert!(!report.contains("RestoreHostCall"), "{report}");
@@ -398,7 +397,7 @@ worker.start()
         .await
         .unwrap();
         let report = restored.profile().report();
-        assert!(report.contains("host net_wait_async "), "{report}");
+        assert!(report.contains("batch net_wait_async "), "{report}");
         assert!(report.contains("entry step_async "), "{report}");
         restored.snapshot().unwrap();
     }

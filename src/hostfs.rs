@@ -41,10 +41,69 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cap_fs_ext::{DirExt, SystemTimeSpec};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
+use futures::{FutureExt, future::BoxFuture};
 use hyperlight_host::func::Registerable;
 use tracing::{debug, trace};
 
 use crate::{HOST_CALL_MAX, Mount, errno};
+
+pub(crate) type BatchOperation = BoxFuture<'static, io::Result<Vec<u8>>>;
+type PrepareOperation = Arc<
+    dyn Fn(Vec<hyperlight_host::func::ParameterValue>) -> anyhow::Result<BatchOperation>
+        + Send
+        + Sync,
+>;
+pub(crate) type BatchFunctions = std::collections::BTreeMap<&'static str, PrepareOperation>;
+
+// Register the same typed implementation on both paths. Preparing an async
+// operation validates and owns its arguments without accessing the filesystem.
+macro_rules! register_fs {
+    ($target:expr, $batch:expr, $profile:expr, $mounts:ident, $name:literal,
+     move |$($arg:ident: $ty:ty),* $(,)?| -> hyperlight_host::Result<$ret:ty> $body:block $(,)?) => {{
+        let handler = Arc::new(move |immediate, $($arg: $ty),*| {
+            let $mounts = Mounts { entries: $mounts.entries.clone(), immediate };
+            async move {
+                let result: hyperlight_host::Result<$ret> = async move { $body }.await;
+                result
+            }
+        });
+        let immediate = handler.clone();
+        let prof = $profile.clone();
+        $target.register_host_function($name, move |$($arg: $ty),*| -> hyperlight_host::Result<$ret> {
+            let _profile = prof.host($name);
+            immediate(true, $($arg),*).now_or_never().ok_or_else(|| {
+                hyperlight_host::HyperlightError::Error("immediate filesystem dispatcher yielded".into())
+            })?
+        })?;
+        let prof = $profile.clone();
+        $batch.insert($name, Arc::new(move |params| {
+            let ($($arg,)*) = <($($ty,)*) as hyperlight_host::func::ParameterTuple>::from_value(params)?;
+            let handler = handler.clone();
+            let prof = prof.clone();
+            Ok(Box::pin(async move {
+                    let mut operation = Box::pin(handler(false, $($arg),*));
+                    let result = std::future::poll_fn(|cx| {
+                        prof.time(concat!("async ", $name), || operation.as_mut().poll(cx))
+                    }).await.map_err(io::Error::other)?;
+                    let value = hyperlight_host::func::SupportedReturnType::into_value(result);
+                    let bytes = match value {
+                        hyperlight_host::func::ReturnValue::Int(value) => value.to_le_bytes().to_vec(),
+                        hyperlight_host::func::ReturnValue::VecBytes(bytes) => bytes,
+                        _ => return Err(io::Error::other("invalid filesystem return type")),
+                    };
+                    let mut reply = vec![0];
+                    if bytes.len() >= HOST_CALL_MAX {
+                        // fs_list also requires an entry count on error.
+                        reply.extend_from_slice(&(-errno::EOVERFLOW).to_le_bytes());
+                        reply.extend_from_slice(&0u32.to_le_bytes());
+                    } else {
+                        reply.extend_from_slice(&bytes);
+                    }
+                    Ok(reply)
+            }) as BatchOperation)
+        }) as PrepareOperation);
+    }};
+}
 
 /// Maximum bytes per read/write host call.  The guest queries this
 /// value via `GetHostFsChunkSize` at mount time — changing it here
@@ -166,8 +225,17 @@ impl DirEntry {
 /// panic in a method is caught (unless the host is built with
 /// `panic = "abort"`), and the guest told `EIO`.
 ///
-/// Each method runs while the guest is stopped in a host call. The guest
-/// has no handles: every read and write names its path and offset, and a
+/// Methods return [`FsFuture`]s, polled outside VM entry while the calling
+/// guest thread waits. They must not block the executor. Independent guest
+/// threads can issue concurrent operations. Dropping a wait drops its future,
+/// but cannot undo effects the backend has already performed.
+///
+/// Boot and non-parkable kernel paths cannot await: their futures are polled
+/// once and must be immediately ready. A pending future is dropped and the
+/// guest receives `EAGAIN`, with a host warning. No executor is blocked or
+/// created to wait for it. Local directory mounts provide an inline fallback.
+///
+/// The guest has no handles: every read and write names its path and offset, and a
 /// large transfer is many calls of at most 64 KiB. A directory is read by
 /// calling [`list`](Self::list) once per entry, taking the next entry of
 /// each listing by its position, so a listing must come back in the same
@@ -177,52 +245,55 @@ impl DirEntry {
 ///
 /// Methods added to this trait will come with defaults.
 pub trait FsBackend: Send + Sync {
-    fn stat(&self, path: &str) -> io::Result<FileStat>;
+    fn stat<'a>(&'a self, path: &'a str) -> FsFuture<'a, FileStat>;
     /// Read into `buf` from `offset`; fewer bytes than asked means the end.
-    fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+    fn read<'a>(&'a self, path: &'a str, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize>;
     /// Write `data` at `offset`, or at the end for `None`, creating the
     /// file if it does not exist.
-    fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()>;
-    fn create_dir(&self, path: &str) -> io::Result<()>;
+    fn write<'a>(&'a self, path: &'a str, offset: Option<u64>, data: &'a [u8]) -> FsFuture<'a, ()>;
+    fn create_dir<'a>(&'a self, path: &'a str) -> FsFuture<'a, ()>;
     /// Remove a file or an empty directory.
-    fn remove(&self, path: &str) -> io::Result<()>;
-    fn truncate(&self, path: &str, len: u64) -> io::Result<()>;
-    fn list(&self, path: &str) -> io::Result<Vec<DirEntry>>;
-    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    fn remove<'a>(&'a self, path: &'a str) -> FsFuture<'a, ()>;
+    fn truncate<'a>(&'a self, path: &'a str, len: u64) -> FsFuture<'a, ()>;
+    fn list<'a>(&'a self, path: &'a str) -> FsFuture<'a, Vec<DirEntry>>;
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> FsFuture<'a, ()>;
     /// Make `link` a symbolic link to `target`.  Refused by default.
-    fn symlink(&self, _link: &str, _target: &str) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn symlink<'a>(&'a self, _link: &'a str, _target: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
     }
     /// The target of a symbolic link.  Reserved: the kernel makes no
     /// link nodes on a hostfs mount yet, so a guest program never asks.
-    fn read_link(&self, _path: &str) -> io::Result<String> {
-        Err(io::ErrorKind::InvalidInput.into())
+    fn read_link<'a>(&'a self, _path: &'a str) -> FsFuture<'a, String> {
+        Box::pin(async { Err(io::ErrorKind::InvalidInput.into()) })
     }
     /// Make `dst` a hard link to `src`.  Refused by default.
-    fn hard_link(&self, _src: &str, _dst: &str) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn hard_link<'a>(&'a self, _src: &'a str, _dst: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
     }
     /// Set the permission bits.  Ignored by default.
-    fn chmod(&self, _path: &str, _mode: u32) -> io::Result<()> {
-        Ok(())
+    fn chmod<'a>(&'a self, _path: &'a str, _mode: u32) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
     /// Set the access and modification times, those that are `Some`, at
     /// or after the epoch.  Ignored by default.
-    fn set_times(
-        &self,
-        _path: &str,
+    fn set_times<'a>(
+        &'a self,
+        _path: &'a str,
         _accessed: Option<SystemTime>,
         _modified: Option<SystemTime>,
-    ) -> io::Result<()> {
-        Ok(())
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
+
+/// An object-safe, sendable filesystem operation that may borrow its buffers.
+pub type FsFuture<'a, T> = BoxFuture<'a, io::Result<T>>;
 
 /// A host directory, the backend of a mount made with [`Mount::rw`] or
 /// [`Mount::ro`].
 struct DirBackend(Dir);
 
-impl FsBackend for DirBackend {
+impl DirBackend {
     fn stat(&self, path: &str) -> io::Result<FileStat> {
         // Empty path = stat the mount root itself.
         let m = if path.is_empty() {
@@ -364,10 +435,102 @@ impl FsBackend for DirBackend {
     }
 }
 
+struct BlockingOperation<T>(tokio::task::JoinHandle<io::Result<T>>);
+
+impl<T> Drop for BlockingOperation<T> {
+    fn drop(&mut self) {
+        // Aborting a queued job cannot stop an OS operation already running.
+        self.0.abort();
+    }
+}
+
+struct AsyncDirBackend {
+    directory: Arc<DirBackend>,
+    immediate: bool,
+}
+
+impl AsyncDirBackend {
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&DirBackend) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        if self.immediate {
+            return operation(&self.directory);
+        }
+        let directory = self.directory.clone();
+        let mut job = BlockingOperation(tokio::task::spawn_blocking(move || operation(&directory)));
+        (&mut job.0).await.map_err(io::Error::other)?
+    }
+}
+
+macro_rules! directory_operation {
+    ($name:ident($($path:ident),+) $(, $arg:ident: $ty:ty)* => $ret:ty) => {
+        fn $name<'a>(&'a self, $($path: &'a str,)+ $($arg: $ty),*) -> FsFuture<'a, $ret> {
+            Box::pin(async move {
+                $(let $path = $path.to_owned();)+
+                self.run(move |directory| directory.$name($(&$path,)+ $($arg),*)).await
+            })
+        }
+    };
+}
+
+impl FsBackend for AsyncDirBackend {
+    directory_operation!(stat(path) => FileStat);
+    directory_operation!(create_dir(path) => ());
+    directory_operation!(remove(path) => ());
+    directory_operation!(truncate(path), len: u64 => ());
+    directory_operation!(list(path) => Vec<DirEntry>);
+    directory_operation!(rename(from, to) => ());
+    directory_operation!(symlink(link, target) => ());
+    directory_operation!(read_link(path) => String);
+    directory_operation!(hard_link(src, dst) => ());
+    directory_operation!(chmod(path), mode: u32 => ());
+    directory_operation!(set_times(path), accessed: Option<SystemTime>, modified: Option<SystemTime> => ());
+
+    fn read<'a>(&'a self, path: &'a str, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            if self.immediate {
+                return self.directory.read(path, offset, buf);
+            }
+            let path = path.to_owned();
+            let len = buf.len();
+            let (data, n) = self
+                .run(move |directory| {
+                    let mut data = vec![0; len];
+                    let n = directory.read(&path, offset, &mut data)?;
+                    Ok((data, n))
+                })
+                .await?;
+            buf[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        })
+    }
+
+    fn write<'a>(&'a self, path: &'a str, offset: Option<u64>, data: &'a [u8]) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            if self.immediate {
+                return self.directory.write(path, offset, data);
+            }
+            let path = path.to_owned();
+            let data = data.to_vec();
+            self.run(move |directory| directory.write(&path, offset, &data))
+                .await
+        })
+    }
+}
+
+struct Backend {
+    asynchronous: Arc<dyn FsBackend>,
+    immediate: Arc<dyn FsBackend>,
+}
+
 /// The backend serving `mount`: its own, or its host directory's.
-fn open_backend(mount: &Mount) -> crate::Result<Arc<dyn FsBackend>> {
+fn open_backend(mount: &Mount) -> crate::Result<Backend> {
     if let Some(backend) = &mount.backend {
-        return Ok(backend.clone());
+        return Ok(Backend {
+            asynchronous: backend.clone(),
+            immediate: backend.clone(),
+        });
     }
     let d = Dir::open_ambient_dir(&mount.host_path, ambient_authority()).map_err(|source| {
         crate::Error::Mount {
@@ -376,26 +539,46 @@ fn open_backend(mount: &Mount) -> crate::Result<Arc<dyn FsBackend>> {
             source,
         }
     })?;
-    Ok(Arc::new(DirBackend(d)))
+    let directory = Arc::new(DirBackend(d));
+    Ok(Backend {
+        asynchronous: Arc::new(AsyncDirBackend {
+            directory: directory.clone(),
+            immediate: false,
+        }),
+        immediate: Arc::new(AsyncDirBackend {
+            directory,
+            immediate: true,
+        }),
+    })
 }
 
 /// The mounts a guest's `fs_*` calls name by index.
-struct Mounts(Vec<(Arc<dyn FsBackend>, bool)>);
+struct Mounts {
+    entries: Arc<Vec<(Backend, bool)>>,
+    immediate: bool,
+}
 
 impl Mounts {
     /// The backend of mount `idx`, or `EINVAL`.
     fn get(&self, idx: i32) -> Result<Guarded<'_>, i32> {
         usize::try_from(idx)
             .ok()
-            .and_then(|i| self.0.get(i))
-            .map(|(b, _)| Guarded(&**b))
+            .and_then(|i| self.entries.get(i))
+            .map(|(b, _)| Guarded {
+                backend: if self.immediate {
+                    &*b.immediate
+                } else {
+                    &*b.asynchronous
+                },
+                immediate: self.immediate,
+            })
             .ok_or(errno::EINVAL)
     }
 
     /// The backend of mount `idx` for a write: `EROFS` if it is read-only.
     fn writable(&self, idx: i32) -> Result<Guarded<'_>, i32> {
         let backend = self.get(idx)?;
-        if self.0[idx as usize].1 {
+        if self.entries[idx as usize].1 {
             return Err(errno::EROFS);
         }
         Ok(backend)
@@ -404,59 +587,77 @@ impl Mounts {
 
 /// A backend whose panics are the guest's `EIO`, not the host's: the
 /// embedder's code must not take the sandbox down with it.
-struct Guarded<'a>(&'a dyn FsBackend);
+struct Guarded<'a> {
+    backend: &'a dyn FsBackend,
+    immediate: bool,
+}
 
 impl Guarded<'_> {
-    fn ask<T>(&self, op: impl FnOnce(&dyn FsBackend) -> io::Result<T>) -> io::Result<T> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(self.0)))
-            .unwrap_or_else(|_| Err(io::Error::other("the mount's backend panicked")))
+    async fn ask<'a, T>(
+        &'a self,
+        op: impl FnOnce(&'a dyn FsBackend) -> FsFuture<'a, T>,
+    ) -> io::Result<T> {
+        // Catch both construction and polling panics, including after a yield.
+        let future = std::panic::AssertUnwindSafe(async { op(self.backend).await }).catch_unwind();
+        let result = if self.immediate {
+            match future.now_or_never() {
+                Some(result) => result,
+                None => {
+                    tracing::warn!("hostfs: backend yielded in a non-parkable host call");
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
+        } else {
+            future.await
+        };
+        result.unwrap_or_else(|_| Err(io::Error::other("the mount's backend panicked")))
     }
 }
 
-impl FsBackend for Guarded<'_> {
-    fn stat(&self, path: &str) -> io::Result<FileStat> {
-        self.ask(|b| b.stat(path))
+impl Guarded<'_> {
+    async fn stat(&self, path: &str) -> io::Result<FileStat> {
+        self.ask(|b| b.stat(path)).await
     }
-    fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.ask(|b| b.read(path, offset, buf))
+    async fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.ask(|b| b.read(path, offset, buf)).await
     }
-    fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()> {
-        self.ask(|b| b.write(path, offset, data))
+    async fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()> {
+        self.ask(|b| b.write(path, offset, data)).await
     }
-    fn create_dir(&self, path: &str) -> io::Result<()> {
-        self.ask(|b| b.create_dir(path))
+    async fn create_dir(&self, path: &str) -> io::Result<()> {
+        self.ask(|b| b.create_dir(path)).await
     }
-    fn remove(&self, path: &str) -> io::Result<()> {
-        self.ask(|b| b.remove(path))
+    async fn remove(&self, path: &str) -> io::Result<()> {
+        self.ask(|b| b.remove(path)).await
     }
-    fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
-        self.ask(|b| b.truncate(path, len))
+    async fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
+        self.ask(|b| b.truncate(path, len)).await
     }
-    fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
-        self.ask(|b| b.list(path))
+    async fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
+        self.ask(|b| b.list(path)).await
     }
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.ask(|b| b.rename(from, to))
+    async fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.ask(|b| b.rename(from, to)).await
     }
-    fn symlink(&self, link: &str, target: &str) -> io::Result<()> {
-        self.ask(|b| b.symlink(link, target))
+    async fn symlink(&self, link: &str, target: &str) -> io::Result<()> {
+        self.ask(|b| b.symlink(link, target)).await
     }
-    fn read_link(&self, path: &str) -> io::Result<String> {
-        self.ask(|b| b.read_link(path))
+    async fn read_link(&self, path: &str) -> io::Result<String> {
+        self.ask(|b| b.read_link(path)).await
     }
-    fn hard_link(&self, src: &str, dst: &str) -> io::Result<()> {
-        self.ask(|b| b.hard_link(src, dst))
+    async fn hard_link(&self, src: &str, dst: &str) -> io::Result<()> {
+        self.ask(|b| b.hard_link(src, dst)).await
     }
-    fn chmod(&self, path: &str, mode: u32) -> io::Result<()> {
-        self.ask(|b| b.chmod(path, mode))
+    async fn chmod(&self, path: &str, mode: u32) -> io::Result<()> {
+        self.ask(|b| b.chmod(path, mode)).await
     }
-    fn set_times(
+    async fn set_times(
         &self,
         path: &str,
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()> {
-        self.ask(|b| b.set_times(path, accessed, modified))
+        self.ask(|b| b.set_times(path, accessed, modified)).await
     }
 }
 
@@ -471,7 +672,8 @@ pub(crate) fn register(
     target: &mut impl Registerable,
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
-) -> crate::Result<()> {
+) -> crate::Result<Arc<BatchFunctions>> {
+    let mut batch = BatchFunctions::new();
     let mut opened = Vec::with_capacity(mounts.len());
     for (i, m) in mounts.iter().enumerate() {
         opened.push((open_backend(m)?, m.readonly));
@@ -484,7 +686,10 @@ pub(crate) fn register(
             "hostfs: opened mount",
         );
     }
-    let mounts = Arc::new(Mounts(opened));
+    let mounts = Arc::new(Mounts {
+        entries: Arc::new(opened),
+        immediate: false,
+    });
 
     // ── fs_stat ─────────────────────────────────────────────────
     //
@@ -497,13 +702,15 @@ pub(crate) fn register(
     //   [18..54] atime, mtime, ctime: each i64 seconds since the epoch, u32 nanoseconds
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_stat",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
-                let _profile = prof.host("fs_stat");
                 let stat = match mounts.get(mount_idx) {
-                    Ok(b) => b.stat(&path),
+                    Ok(b) => b.stat(&path).await,
                     Err(code) => return Ok(status_vec(code)),
                 };
                 Ok(match stat {
@@ -525,7 +732,7 @@ pub(crate) fn register(
                     Err(e) => errno_vec(e),
                 })
             },
-        )?;
+        );
     }
 
     // ── fs_read_bytes ───────────────────────────────────────────
@@ -537,22 +744,24 @@ pub(crate) fn register(
     // EOF is implicit: data shorter than requested → at end.
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_read_bytes",
             move |mount_idx: i32,
                   path: String,
                   offset: u64,
                   len: u64|
                   -> hyperlight_host::Result<Vec<u8>> {
-                let _profile = prof.host("fs_read_bytes");
                 let backend = match mounts.get(mount_idx) {
                     Ok(b) => b,
                     Err(code) => return Ok(status_vec(code)),
                 };
                 let len = (len.min(CHUNK as u64) as usize).max(1);
                 let mut buf = vec![0u8; 4 + len];
-                Ok(match backend.read(&path, offset, &mut buf[4..]) {
+                Ok(match backend.read(&path, offset, &mut buf[4..]).await {
                     Ok(n) => {
                         // A backend that says it read more than it was given
                         // room for is cut to the room.
@@ -562,7 +771,7 @@ pub(crate) fn register(
                     Err(e) => errno_vec(e),
                 })
             },
-        )?;
+        );
     }
 
     // ── fs_write_bytes ──────────────────────────────────────────
@@ -571,8 +780,11 @@ pub(crate) fn register(
     // Returns i32: 0 or -errno.
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_write_bytes",
             move |mount_idx: i32,
                   path: String,
@@ -580,60 +792,75 @@ pub(crate) fn register(
                   append: i32,
                   data: Vec<u8>|
                   -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_write_bytes");
                 let offset = (append == 0).then_some(offset);
                 Ok(status(
                     mounts
                         .writable(mount_idx)
-                        .map(|b| b.write(&path, offset, &data)),
-                ))
+                        .map(|b| async move { b.write(&path, offset, &data).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_mkdir ────────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_mkdir",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_mkdir");
                 Ok(status(
-                    mounts.writable(mount_idx).map(|b| b.create_dir(&path)),
-                ))
+                    mounts
+                        .writable(mount_idx)
+                        .map(|b| async move { b.create_dir(&path).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_unlink ───────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_unlink",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_unlink");
-                Ok(status(mounts.writable(mount_idx).map(|b| b.remove(&path))))
+                Ok(status(
+                    mounts
+                        .writable(mount_idx)
+                        .map(|b| async move { b.remove(&path).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_truncate ─────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_truncate",
             move |mount_idx: i32, path: String, length: u64| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_truncate");
                 Ok(status(
                     mounts
                         .writable(mount_idx)
-                        .map(|b| b.truncate(&path, length)),
-                ))
+                        .map(|b| async move { b.truncate(&path, length).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_list ─────────────────────────────────────────────────
@@ -656,13 +883,15 @@ pub(crate) fn register(
             buf.extend(0u32.to_le_bytes());
             buf
         };
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_list",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
-                let _profile = prof.host("fs_list");
                 let entries = match mounts.get(mount_idx) {
-                    Ok(b) => b.list(&path),
+                    Ok(b) => b.list(&path).await,
                     Err(code) => return Ok(list_error(code)),
                 };
                 let entries = match entries {
@@ -702,42 +931,50 @@ pub(crate) fn register(
                 buf[4..8].copy_from_slice(&count.to_le_bytes());
                 Ok(buf)
             },
-        )?;
+        );
     }
 
     // ── fs_rename ───────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_rename",
             move |mount_idx: i32, from: String, to: String| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_rename");
                 Ok(status(
-                    mounts.writable(mount_idx).map(|b| b.rename(&from, &to)),
-                ))
+                    mounts
+                        .writable(mount_idx)
+                        .map(|b| async move { b.rename(&from, &to).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_symlink ──────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_symlink",
             move |mount_idx: i32,
                   link_path: String,
                   target_path: String|
                   -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_symlink");
                 Ok(status(
                     mounts
                         .writable(mount_idx)
-                        .map(|b| b.symlink(&link_path, &target_path)),
-                ))
+                        .map(|b| async move { b.symlink(&link_path, &target_path).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_readlink ─────────────────────────────────────────────
@@ -747,13 +984,15 @@ pub(crate) fn register(
     //   [4..]   bytes target path (UTF-8)
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_readlink",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
-                let _profile = prof.host("fs_readlink");
                 let target_path = match mounts.get(mount_idx) {
-                    Ok(b) => b.read_link(&path),
+                    Ok(b) => b.read_link(&path).await,
                     Err(code) => return Ok(status_vec(code)),
                 };
                 Ok(match target_path {
@@ -769,42 +1008,52 @@ pub(crate) fn register(
                     Err(e) => errno_vec(e),
                 })
             },
-        )?;
+        );
     }
 
     // ── fs_link ─────────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_link",
             move |mount_idx: i32, src: String, dst: String| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_link");
                 Ok(status(
-                    mounts.writable(mount_idx).map(|b| b.hard_link(&src, &dst)),
-                ))
+                    mounts
+                        .writable(mount_idx)
+                        .map(|b| async move { b.hard_link(&src, &dst).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_chmod ────────────────────────────────────────────────
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_chmod",
             move |mount_idx: i32, path: String, mode: i32| -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_chmod");
                 // The kernel sends the mode as a C int.  Only the
                 // permission bits, for any backend: setuid, setgid and
                 // sticky would let a guest plant a setuid program on the
                 // host.
                 let mode = mode as u32 & 0o777;
                 Ok(status(
-                    mounts.writable(mount_idx).map(|b| b.chmod(&path, mode)),
-                ))
+                    mounts
+                        .writable(mount_idx)
+                        .map(|b| async move { b.chmod(&path, mode).await }),
+                )
+                .await)
             },
-        )?;
+        );
     }
 
     // ── fs_set_times ────────────────────────────────────────────
@@ -815,8 +1064,11 @@ pub(crate) fn register(
     // the guest's clock.
     {
         let mounts = mounts.clone();
-        let prof = profile.clone();
-        target.register_host_function(
+        register_fs!(
+            target,
+            batch,
+            profile,
+            mounts,
             "fs_set_times",
             move |mount_idx: i32,
                   path: String,
@@ -826,7 +1078,6 @@ pub(crate) fn register(
                   mtime_secs: i64,
                   mtime_nanos: i32|
                   -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("fs_set_times");
                 let backend = match mounts.writable(mount_idx) {
                     Ok(b) => b,
                     Err(code) => return Ok(-code),
@@ -837,12 +1088,12 @@ pub(crate) fn register(
                 ) else {
                     return Ok(-errno::EINVAL);
                 };
-                Ok(status(Ok(backend.set_times(&path, accessed, modified))))
+                Ok(status(Ok(backend.set_times(&path, accessed, modified))).await)
             },
-        )?;
+        );
     }
 
-    Ok(())
+    Ok(Arc::new(batch))
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -938,10 +1189,12 @@ fn synth_mode(m: &cap_std::fs::Metadata) -> u32 {
 
 /// The `i32` reply of a call that names a mount: 0, or `-errno` for the
 /// mount it could not use or the operation's failure.
-fn status(r: Result<io::Result<()>, i32>) -> i32 {
+async fn status(r: Result<impl std::future::Future<Output = io::Result<()>>, i32>) -> i32 {
     match r {
-        Ok(Ok(())) => 0,
-        Ok(Err(e)) => neg_errno(e),
+        Ok(future) => match future.await {
+            Ok(()) => 0,
+            Err(e) => neg_errno(e),
+        },
         Err(code) => -code,
     }
 }
@@ -966,6 +1219,46 @@ fn neg_errno(e: io::Error) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonparkable_calls_complete_inline_or_drop_pending_futures() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = AsyncDirBackend {
+            directory: Arc::new(DirBackend(
+                Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap(),
+            )),
+            immediate: true,
+        };
+        let guarded = Guarded {
+            backend: &backend,
+            immediate: true,
+        };
+        let stat = guarded.stat("").now_or_never().unwrap().unwrap();
+        assert_eq!(stat.mode & S_IFMT, S_IFDIR);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let result = guarded
+            .ask(|_| {
+                Box::pin(async move {
+                    let _guard = guard;
+                    std::future::pending::<io::Result<()>>().await
+                })
+            })
+            .now_or_never()
+            .expect("nonparkable call must not await");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 
     /// A directory listing stops just past what one reply holds, instead
     /// of reading the whole directory into host memory first.

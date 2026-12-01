@@ -54,6 +54,7 @@ mod errno;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod hostconsole;
 mod hostfs;
 mod hostnet;
 pub mod net_policy;
@@ -61,7 +62,7 @@ mod profile;
 mod timer;
 
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
-pub use hostfs::{DirEntry, FileStat, FsBackend, S_IFDIR, S_IFMT, S_IFREG};
+pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
 pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
     ResolveError,
@@ -78,7 +79,8 @@ pub use profile::Profile;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// This kernel does not negotiate async calls and restore interruption.
+    /// This kernel lacks the async transport and restore interruption required
+    /// by user host functions, including synchronous registrations.
     #[error("the kernel does not support async host calls with restore interruption")]
     AsyncHostCallsUnsupported,
     /// A host readiness wait failed.
@@ -214,6 +216,7 @@ where
 }
 
 /// The host functions a sandbox offers, by name.
+#[derive(Clone)]
 enum RegisteredHostFunction {
     Sync(HostFunction),
     Async(async_calls::Handler),
@@ -253,12 +256,21 @@ fn dispatch_host_call(
             .join("\n"))
     } else {
         match (table.get(name), std::str::from_utf8(args)) {
-            (Some(RegisteredHostFunction::Sync(f)), Ok(args)) => f(args),
-            (Some(RegisteredHostFunction::Async(f)), Ok(args)) => {
+            (Some(function), Ok(args)) => {
+                let function = function.clone();
+                let handler = closure_handler(move |args: String| {
+                    let function = function.clone();
+                    async move {
+                        match function {
+                            RegisteredHostFunction::Sync(f) => f(&args),
+                            RegisteredHostFunction::Async(f) => f(args).await,
+                        }
+                    }
+                });
                 match inbox
                     .lock()
                     .unwrap()
-                    .submit(name.into(), args.into(), f.clone())
+                    .submit(name.into(), args.into(), handler)
                 {
                     Ok(id) => {
                         return async_calls::pending_reply(id);
@@ -1177,6 +1189,7 @@ impl Capture {
 /// and what they keep of it for the embedder ([`SandboxBuilder::output_limit`],
 /// [`SandboxBuilder::echo_output`]).
 struct Console {
+    pending: hostconsole::OutputQueue,
     /// Bytes each capture keeps between drains.
     limit: usize,
     /// Whether the output also goes to this process's stdout and stderr.
@@ -1197,6 +1210,7 @@ struct Console {
 impl Console {
     fn new(limit: usize, echo: bool, terminal: bool) -> Self {
         Self {
+            pending: hostconsole::OutputQueue::default(),
             limit,
             echo,
             terminal: terminal.into(),
@@ -1254,6 +1268,7 @@ impl Console {
     /// character the snapshot's own timeline left cut short is dropped too
     /// (its end, should the restored guest write it, reads as U+FFFD).
     fn forget(&self) {
+        self.pending.clear();
         for decoder in self.decoders.lock().unwrap().iter_mut() {
             decoder.partial.clear();
         }
@@ -1306,6 +1321,8 @@ pub(crate) struct GuestConfig {
     /// The embedder's functions, served through `HostCall`.
     host_functions: HostFunctionTable,
     async_inbox: Arc<Mutex<async_calls::Inbox>>,
+    batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
+    halt_failed: std::sync::atomic::AtomicBool,
     /// Whether to register `HostWriteErr`; off only to test a host
     /// without it ([`SandboxBuilder::without_host_write_err`]).
     host_write_err: bool,
@@ -1358,6 +1375,8 @@ impl GuestConfig {
             result: Arc::new(Mutex::new(None)),
             host_functions: HostFunctionTable::default(),
             async_inbox: Arc::default(),
+            batch_filesystem: Mutex::default(),
+            halt_failed: std::sync::atomic::AtomicBool::new(false),
             host_write_err: true,
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -1691,7 +1710,9 @@ impl GuestConfig {
                 let _profile = prof.host("ReadStdin");
                 use std::io::Read;
                 let mut data = vec![0u8; 4096];
-                let n = std::io::stdin().read(&mut data).unwrap_or(0);
+                let n = std::io::stdin()
+                    .read(&mut data)
+                    .map_err(|error| hyperlight_host::new_error!("stdin read failed: {}", error))?;
                 data.truncate(n);
                 Ok(data)
             },
@@ -1711,15 +1732,7 @@ impl GuestConfig {
             "ConsoleIsTerminal",
             move |stream: i32| -> hyperlight_host::Result<i32> {
                 let _profile = prof.host("ConsoleIsTerminal");
-                use std::io::IsTerminal;
-                let terminal = console.echo
-                    && console.terminal.load(std::sync::atomic::Ordering::Relaxed)
-                    && match stream {
-                        0 => std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-                        1 => std::io::stderr().is_terminal(),
-                        _ => false,
-                    };
-                Ok(i32::from(terminal))
+                Ok(hostconsole::is_terminal(&console, stream))
             },
         )?;
 
@@ -1738,27 +1751,8 @@ impl GuestConfig {
                   bytes: Vec<u8>|
                   -> hyperlight_host::Result<i32> {
                 let _profile = prof.host("Yield");
-                let mut events = events.lock().unwrap();
-                // What the entry saw of the call in flight rides on its
-                // Yield, so a call costs no exit of its own: still running,
-                // or returned with its status and result.
-                if flags & YIELD_CALL_STARTED != 0 {
-                    events.push(Event::CallStarted);
-                }
-                if flags & YIELD_CALL_DONE != 0 {
-                    if !bytes.is_empty() {
-                        *result.lock().unwrap() = Some(bytes);
-                    }
-                    events.push(Event::Outcome(if status == 0 {
-                        Yield::CallDone
-                    } else {
-                        Yield::CallFailed { status }
-                    }));
-                }
-                // Keep the absolute deadline so time the host spends elsewhere
-                // counts against it and the guest timer still fires on schedule.
-                let until = (ns != 0).then(|| Instant::now() + Duration::from_nanos(ns));
-                events.push(Event::Outcome(Yield::Blocked { until }));
+                Self::record_yield(&events, &result, ns, flags, status, bytes)
+                    .map_err(|error| HyperlightError::Error(error.to_string()))?;
                 Ok(0)
             },
         )?;
@@ -1817,14 +1811,17 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let table = self.host_functions.clone();
+        let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
+        *self.batch_filesystem.lock().unwrap() = filesystem.clone();
+        let console_version = u64::from(self.host_write_err);
         target.register_host_function(
-            "AsyncHostCallBatchNames",
-            move || -> hyperlight_host::Result<Vec<u8>> {
-                async_batch::names(&table)
-                    .map_err(|error| HyperlightError::Error(error.to_string()))
-            },
+            "AsyncHostConsoleVersion",
+            move || -> hyperlight_host::Result<u64> { Ok(console_version) },
         )?;
+        target
+            .register_host_function("AsyncHostFsVersion", || -> hyperlight_host::Result<u64> {
+                Ok(1)
+            })?;
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
         let net = self
@@ -1832,12 +1829,22 @@ impl GuestConfig {
             .clone()
             .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
         let prof = self.profile.clone();
+        let console = self.console.clone();
         target.register_host_function(
             "AsyncHostCallBatch",
             move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("AsyncHostCallBatch");
-                async_batch::submit(&bytes, &table, &net, &inbox, &prof)
-                    .map_err(|error| HyperlightError::Error(error.to_string()))
+                async_batch::submit(
+                    &bytes,
+                    &table,
+                    &net,
+                    &inbox,
+                    &filesystem,
+                    &console,
+                    &prof,
+                    false,
+                )
+                .map_err(|error| HyperlightError::Error(error.to_string()))
             },
         )?;
         let inbox = self.async_inbox.clone();
@@ -1846,14 +1853,6 @@ impl GuestConfig {
             move || -> hyperlight_host::Result<u64> {
                 inbox.lock().unwrap().interrupt_supported = true;
                 Ok(1)
-            },
-        )?;
-        let inbox = self.async_inbox.clone();
-        target.register_host_function(
-            "CancelAsyncHostCall",
-            move |id: u64| -> hyperlight_host::Result<i32> {
-                inbox.lock().unwrap().cancel(id);
-                Ok(0)
             },
         )?;
         let events = self.events.clone();
@@ -1889,7 +1888,6 @@ impl GuestConfig {
         // a guest saved under one and restored without it has its sockets
         // die on resume, and one saved without and restored under one gets
         // to use the network.
-        hostfs::register(target, &self.mounts, &self.profile)?;
         match &self.net {
             Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
             None => hostnet::register(
@@ -1931,19 +1929,112 @@ impl GuestConfig {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
-        if let Err(e) = self.profile.entry(name, || sandbox.call::<()>(name, args)) {
-            // A guest stopped short (an abort, a crash, a cancel) poisons
-            // the sandbox: its timeline ends here, and a character it left
-            // cut short with it.  A call refused before the guest ran (too
-            // large for H2G, say) leaves it going, and the character too.
-            if sandbox.status().is_poisoned() {
-                self.console.finish();
+        let report = match self
+            .profile
+            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        {
+            Ok(report) => report,
+            Err(e) => {
+                // A guest stopped short (an abort, a crash, a cancel) poisons
+                // the sandbox: its timeline ends here, and a character it left
+                // cut short with it.  A call refused before the guest ran (too
+                // large for H2G, say) leaves it going, and the character too.
+                if sandbox.status().is_poisoned() {
+                    self.console.finish();
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
+        };
+        if !report.is_empty()
+            && let Err(error) = self.accept_halt_report(&report)
+        {
+            self.halt_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.async_inbox.lock().unwrap().clear();
+            self.console.finish();
+            return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
         let yielded = self.absorb()?;
         debug!(?yielded, name, "entry");
         Ok(yielded)
+    }
+
+    fn record_yield(
+        events: &Mutex<Vec<Event>>,
+        result: &Mutex<Option<Vec<u8>>>,
+        ns: u64,
+        flags: i32,
+        status: i32,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let until = if ns == 0 {
+            None
+        } else {
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_nanos(ns))
+                    .ok_or_else(|| anyhow::anyhow!("guest deadline out of range"))?,
+            )
+        };
+        let mut events = events.lock().unwrap();
+        if flags & YIELD_CALL_STARTED != 0 {
+            events.push(Event::CallStarted);
+        }
+        if flags & YIELD_CALL_DONE != 0 {
+            if !bytes.is_empty() {
+                *result.lock().unwrap() = Some(bytes);
+            }
+            events.push(Event::Outcome(if status == 0 {
+                Yield::CallDone
+            } else {
+                Yield::CallFailed { status }
+            }));
+        }
+        events.push(Event::Outcome(Yield::Blocked { until }));
+        Ok(())
+    }
+
+    fn accept_halt_report(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let report = async_batch::HaltReport::decode(bytes)?;
+        self.async_inbox
+            .lock()
+            .unwrap()
+            .check_guest_ids(&report.ids)
+            .map_err(anyhow::Error::msg)?;
+        // Anchor the deadline before preparing host operations.
+        Self::record_yield(
+            &self.events,
+            &self.result,
+            report.ns,
+            report.flags,
+            report.status,
+            report.result.to_vec(),
+        )?;
+        if !report.batch.is_empty() {
+            let filesystem = self.batch_filesystem.lock().unwrap().clone();
+            let net = self
+                .net
+                .clone()
+                .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let ids = self.profile.time("halt submissions", || {
+                async_batch::submit(
+                    report.batch,
+                    &self.host_functions,
+                    &net,
+                    &self.async_inbox,
+                    &filesystem,
+                    &self.console,
+                    &self.profile,
+                    true,
+                )
+            })?;
+            let mut inbox = self.async_inbox.lock().unwrap();
+            for (record, guest_id) in ids.as_chunks::<12>().0.iter().zip(report.ids) {
+                let id = u64::from_le_bytes(record[..8].try_into()?);
+                inbox.bind_guest_id(id, guest_id);
+            }
+        }
+        Ok(())
     }
 
     /// Take the events of the entry that just halted, in order, fold them
@@ -2600,6 +2691,10 @@ impl SandboxBuilder {
     ///
     /// Registered with the sandbox, not the guest, so a guest restored from
     /// a snapshot calls the functions of the builder that restores it.
+    /// Calls use the same batching and completion path as async handlers.
+    /// The callback runs lazily on the driving executor, outside VM entry;
+    /// keep it short and nonblocking. For blocking work, register an async
+    /// handler that explicitly offloads to a blocking pool.
     pub fn host_function<F>(mut self, name: impl Into<String>, function: F) -> Self
     where
         F: Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
@@ -3111,7 +3206,13 @@ impl AppSandbox {
         if self.sandbox.status().is_unrecoverable() {
             return Err(HyperlightError::UnrecoverableSandbox.into());
         }
-        if self.async_poisoned || self.sandbox.status().is_poisoned() {
+        if self.async_poisoned
+            || self.sandbox.status().is_poisoned()
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Err(HyperlightError::PoisonedSandbox.into());
         }
 
@@ -3119,16 +3220,10 @@ impl AppSandbox {
     }
 
     fn check_async_support(&self) -> Result<()> {
-        if self
-            .config
-            .host_functions
-            .values()
-            .any(|f| matches!(f, RegisteredHostFunction::Async(_)))
-            && {
-                let inbox = self.config.async_inbox.lock().unwrap();
-                !inbox.negotiated || !inbox.interrupt_supported
-            }
-        {
+        if !self.config.host_functions.is_empty() && {
+            let inbox = self.config.async_inbox.lock().unwrap();
+            !inbox.negotiated || !inbox.interrupt_supported
+        } {
             return Err(Error::AsyncHostCallsUnsupported);
         }
         Ok(())
@@ -3237,11 +3332,12 @@ impl AppSandbox {
         if let Some(exit) = self.exited {
             return Ok(exit);
         }
-        if self
-            .config
-            .net
-            .as_ref()
-            .is_some_and(|net| net.needs_async_wait())
+        if !self.async_calls.is_pending()
+            && self
+                .config
+                .net
+                .as_ref()
+                .is_some_and(|net| net.needs_async_wait())
         {
             let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
@@ -3320,6 +3416,9 @@ impl AppSandbox {
     /// script started, or to checkpoint in the middle of the call.
     /// Queued host calls are not polled here, even outside a Tokio runtime;
     /// await [`step`](Self::step) to drive them.
+    /// Socket creation and listener setup can themselves queue host calls.
+    /// Wait for an explicit guest readiness signal before connecting a peer;
+    /// returning from `submit` does not mean the server is listening yet.
     ///
     /// ```no_run
     /// # use hyperlight_unikraft::{SandboxBuilder, Yield};
@@ -3583,6 +3682,9 @@ impl AppSandbox {
         self.exited = None;
         self.pending = None;
         self.async_calls.clear();
+        self.config
+            .halt_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.config.async_inbox.lock().unwrap().negotiated = false;
         self.config.async_inbox.lock().unwrap().interrupt_supported = false;
         self.config.forget();
@@ -3778,14 +3880,24 @@ mod tests {
                      except OSError as e:\n    assert e.errno == errno.{error}, e\n"
                 )
             } else {
-                format!("assert {operation} == 4\n")
+                // Python may retry EINTR before restored writable readiness
+                // has been published for this nonblocking datagram socket.
+                format!(
+                    "try:\n    assert {operation} == 4\n\
+                     except BlockingIOError as e:\n    assert e.errno == errno.EAGAIN, e\n"
+                )
             };
-            let code = format!(
+            app.run(format!(
                 "import socket, errno\ns = socket.socket(socket.AF_INET, socket.{socket_type})\n\
                  s.setblocking(False)\n\
-                 {setup}{completion}s.close()\nprint('resumed')"
-            );
-            app.submit(code).unwrap();
+                 {setup}\n\
+                 import select\n\
+                 if s.type == socket.SOCK_DGRAM: assert select.select([], [s], [], 1)[1]"
+            ))
+            .await
+            .unwrap();
+            app.submit(format!("{completion}s.close()\nprint('resumed')"))
+                .unwrap();
             assert!(app.async_calls.is_pending());
             let snapshot = app.snapshot().unwrap();
             app.restore(snapshot).unwrap();
@@ -3880,9 +3992,10 @@ mod tests {
             .unwrap();
         app.submit("import hyperlight; assert hyperlight.call('wait') == 7")
             .unwrap();
-        let valid = vec![
+        let mut valid = vec![
             1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, b'7',
         ];
+        valid[8..16].copy_from_slice(&(async_calls::GUEST_ID_BIT + 1).to_le_bytes());
         let mut bad_version = valid.clone();
         bad_version[0] = 2;
         let mut unknown_id = valid.clone();

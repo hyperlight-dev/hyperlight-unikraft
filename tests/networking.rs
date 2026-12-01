@@ -35,6 +35,171 @@ except OSError as e:
     print('socket: errno', e.errno)
 "#;
 
+#[tokio::test]
+async fn snapshot_does_not_replay_an_unfinished_socket_option() {
+    let mut original = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::all())
+        .boot()
+        .unwrap();
+    original
+        .run(
+            "import socket\ns = socket.socket()\n\
+         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)",
+        )
+        .await
+        .unwrap();
+    original
+        .submit(
+            "try:\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         except OSError as e:\n    print('option interrupted', e.errno)\n\
+         print('option', s.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR))",
+        )
+        .unwrap();
+    let snapshot = original.snapshot().unwrap();
+    drop(original);
+    let mut restored = SandboxBuilder::from_snapshot(snapshot)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::all())
+        .boot()
+        .unwrap();
+    loop {
+        match restored.step().await.unwrap() {
+            hyperlight_unikraft::Yield::CallDone => break,
+            hyperlight_unikraft::Yield::Blocked { .. } => {}
+            other => panic!("unexpected restore result: {other:?}"),
+        }
+    }
+    let output = restored.drain_output();
+    assert!(output.contains("option interrupted 4"), "{output}");
+    assert!(output.contains("option 0"), "{output}");
+}
+
+#[tokio::test]
+async fn snapshot_of_pending_close_does_not_recreate_listener() {
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::all())
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    sandbox.run("import socket\ns = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\nprint(s.getsockname()[1])").await.unwrap();
+    let port = sandbox.drain_output().trim().parse::<u16>().unwrap();
+    assert!(sandbox.listen_addr(port).is_some());
+    sandbox.submit("s.close()").unwrap();
+    let snapshot = sandbox.snapshot().unwrap();
+    drop(sandbox);
+    let mut restored = SandboxBuilder::from_snapshot(snapshot)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::all())
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    assert!(restored.listen_addr(port).is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match restored.step().await.unwrap() {
+                hyperlight_unikraft::Yield::CallDone => break,
+                hyperlight_unikraft::Yield::Blocked { .. } => {}
+                other => panic!("unexpected restore result: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn socket_batches_preserve_concurrent_receives_and_setup_results() {
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::all())
+        .profile(true)
+        .boot()
+        .unwrap();
+    sandbox.profile().reset();
+    sandbox
+        .run(
+            r#"
+import socket, threading
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(('127.0.0.1', 0))
+listener.listen(4)
+port = listener.getsockname()[1]
+errors = []
+def client(value):
+    try:
+        with socket.create_connection(('127.0.0.1', port)) as s:
+            assert s.getpeername()[1] == port
+            assert s.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
+            s.sendall(bytes([value]) * 150000)
+            s.shutdown(socket.SHUT_WR)
+    except BaseException as e:
+        errors.append(str(e))
+def receive(s):
+    try:
+        with s:
+            data = bytearray()
+            while True:
+                chunk = s.recv(65536)
+                if not chunk: break
+                data.extend(chunk)
+            assert len(data) == 150000, len(data)
+            assert data == bytes([data[0]]) * 150000
+            results.append(data[0])
+    except BaseException as e:
+        errors.append(str(e))
+results = []
+clients = [threading.Thread(target=client, args=(value,)) for value in (65, 66, 67, 68)]
+for t in clients: t.start()
+readers = []
+for _ in clients:
+    connection, _ = listener.accept()
+    t = threading.Thread(target=receive, args=(connection,))
+    t.start()
+    readers.append(t)
+for t in clients + readers: t.join()
+listener.close()
+assert not errors, errors
+assert sorted(results) == [65, 66, 67, 68], results
+print('socket batches ok')
+"#,
+        )
+        .await
+        .unwrap();
+    assert!(sandbox.drain_output().contains("socket batches ok"));
+    let report = sandbox.profile().report();
+    for name in [
+        "net_socket",
+        "net_bind",
+        "net_listen",
+        "net_accept",
+        "net_recvfrom",
+        "net_shutdown",
+        "net_getsockname",
+        "net_getpeername",
+        "net_getsockopt",
+        "net_setsockopt",
+        "net_close",
+        "net_poll",
+    ] {
+        assert!(
+            report.contains(&format!("batch {name} ")),
+            "{name}: {report}"
+        );
+        assert!(
+            !report.contains(&format!("host {name} ")),
+            "{name}: {report}"
+        );
+    }
+    assert!(report.contains("batch net_wait_async "), "{report}");
+    assert!(!report.contains("host net_wait_async "), "{report}");
+}
+
 /// The net_* host functions exist on every path, so a snapshot saved under
 /// a policy restores without one: the restore is accepted and the guest
 /// simply has no network.

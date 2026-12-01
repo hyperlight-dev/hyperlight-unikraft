@@ -11,9 +11,10 @@
 //! before the corresponding syscall that transmits: TCP connect, and
 //! every UDP send.  UDP connect only selects a peer and source address.
 //!
-//! A host function call is a synchronous VM exit: the guest is paused
-//! until it returns, so no host call may block on a peer that lives in
-//! the same guest.  Host sockets are therefore non-blocking: the guest
+//! Immediate host calls pause the guest until they return. Batched socket
+//! operations run as futures outside VM entry, with only their caller parked.
+//! Neither path may block on a peer that lives in the same guest.
+//! Host sockets are therefore non-blocking: the guest
 //! driver checks readiness with `net_poll(timeout=0)` first, and a call
 //! that would block anyway returns `-EAGAIN`, which the guest's socket
 //! layer already treats as "yield and retry". Connect returns EINPROGRESS
@@ -167,11 +168,14 @@ impl AsyncSocket {
     }
 }
 
-struct NetworkWait(Weak<Net>);
+#[derive(Clone)]
+struct NetworkWait(Weak<Net>, Arc<AtomicBool>);
 
 impl Drop for NetworkWait {
     fn drop(&mut self) {
-        if let Some(net) = self.0.upgrade() {
+        if self.1.swap(false, Ordering::Relaxed)
+            && let Some(net) = self.0.upgrade()
+        {
             net.async_waiting.store(false, Ordering::Relaxed);
         }
     }
@@ -1647,7 +1651,8 @@ impl Net {
             tracing::warn!("duplicate asynchronous network wait");
             return int_reply(-errno::EBUSY);
         }
-        let wait = NetworkWait(Arc::downgrade(self));
+        let wait = NetworkWait(Arc::downgrade(self), Arc::new(AtomicBool::new(true)));
+        let cancelled = wait.clone();
         let reply = async move {
             futures::future::poll_fn(|cx| match wait.0.upgrade() {
                 Some(net) => net.poll_ready(cx),
@@ -1656,7 +1661,11 @@ impl Net {
             .await?;
             Ok(int_reply(1))
         };
-        match inbox.lock().unwrap().submit_fallible_reply(reply) {
+        match inbox
+            .lock()
+            .unwrap()
+            .submit_tracked_reply(reply, move || drop(cancelled), || {})
+        {
             Ok(id) => crate::async_calls::pending_reply(id),
             Err(error) => {
                 tracing::warn!(%error, "cannot queue asynchronous network wait");
@@ -1760,6 +1769,187 @@ pub(crate) enum AsyncRequest {
     Connect(i32, i32, String, i32),
     SendTo(i32, Vec<u8>, i32, String, i32),
     Send(i32, Vec<u8>),
+    Socket(SocketRequest),
+}
+
+pub(crate) enum SocketRequest {
+    Socket(i32, i32, i32),
+    Bind(i32, i32, String, i32),
+    Listen(i32, i32),
+    Accept(i32),
+    RecvFrom(i32, i32),
+    Shutdown(i32, i32),
+    Disconnect(i32),
+    PeerName(i32),
+    SockName(i32),
+    GetSockOpt(i32, i32, i32),
+    SetSockOpt(i32, i32, i32, i32),
+    Close(i32),
+    Poll(Vec<(i32, i16)>),
+}
+
+impl SocketRequest {
+    fn decode(
+        name: &str,
+        params: Vec<hyperlight_host::func::ParameterValue>,
+    ) -> anyhow::Result<Self> {
+        use hyperlight_host::func::ParameterTuple;
+        Ok(match name {
+            "net_socket" => {
+                let (family, ty, proto) = <(i32, i32, i32)>::from_value(params)?;
+                Self::Socket(family, ty, proto)
+            }
+            "net_bind" => {
+                let (fd, family, addr, port) = <(i32, i32, String, i32)>::from_value(params)?;
+                Self::Bind(fd, family, addr, port)
+            }
+            "net_listen" | "net_recvfrom" | "net_shutdown" => {
+                let (fd, arg) = <(i32, i32)>::from_value(params)?;
+                match name {
+                    "net_listen" => Self::Listen(fd, arg),
+                    "net_recvfrom" => Self::RecvFrom(fd, arg),
+                    _ => Self::Shutdown(fd, arg),
+                }
+            }
+            "net_accept" | "net_disconnect" | "net_getpeername" | "net_getsockname"
+            | "net_close" => {
+                let (fd,) = <(i32,)>::from_value(params)?;
+                match name {
+                    "net_accept" => Self::Accept(fd),
+                    "net_disconnect" => Self::Disconnect(fd),
+                    "net_getpeername" => Self::PeerName(fd),
+                    "net_close" => Self::Close(fd),
+                    _ => Self::SockName(fd),
+                }
+            }
+            "net_getsockopt" => {
+                let (fd, level, option) = <(i32, i32, i32)>::from_value(params)?;
+                Self::GetSockOpt(fd, level, option)
+            }
+            "net_setsockopt" => {
+                let (fd, level, option, value) = <(i32, i32, i32, i32)>::from_value(params)?;
+                Self::SetSockOpt(fd, level, option, value)
+            }
+            "net_poll" => {
+                let (bytes, timeout) = <(Vec<u8>, i32)>::from_value(params)?;
+                anyhow::ensure!(timeout == 0 && bytes.len() % 8 == 0, "invalid batched poll");
+                Self::Poll(
+                    bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|entry| {
+                            (
+                                i32::from_le_bytes(entry[..4].try_into().unwrap()),
+                                i16::from_le_bytes(entry[4..6].try_into().unwrap()),
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            _ => anyhow::bail!("unsupported batched socket operation"),
+        })
+    }
+
+    fn profile_label(&self) -> &'static str {
+        match self {
+            Self::Socket(..) => "batch net_socket",
+            Self::Bind(..) => "batch net_bind",
+            Self::Listen(..) => "batch net_listen",
+            Self::Accept(..) => "batch net_accept",
+            Self::RecvFrom(..) => "batch net_recvfrom",
+            Self::Shutdown(..) => "batch net_shutdown",
+            Self::Disconnect(..) => "batch net_disconnect",
+            Self::PeerName(..) => "batch net_getpeername",
+            Self::SockName(..) => "batch net_getsockname",
+            Self::GetSockOpt(..) => "batch net_getsockopt",
+            Self::SetSockOpt(..) => "batch net_setsockopt",
+            Self::Close(..) => "batch net_close",
+            Self::Poll(..) => "batch net_poll",
+        }
+    }
+
+    fn execute(self, net: &Net) -> (Vec<u8>, Option<i32>) {
+        let mut created = None;
+        let bytes = match self {
+            Self::Socket(family, ty, proto) => {
+                let result = net.socket(family, ty, proto);
+                created = result.as_ref().ok().copied();
+                ret(result, |fd| fd).to_le_bytes().to_vec()
+            }
+            Self::Bind(fd, family, addr, port) => ret(
+                parse_addr(family, &addr, port)
+                    .ok_or(errno::EINVAL)
+                    .and_then(|addr| net.bind(fd, addr)),
+                |()| 0,
+            )
+            .to_le_bytes()
+            .to_vec(),
+            Self::Listen(fd, backlog) => {
+                ret(net.listen(fd, backlog), |()| 0).to_le_bytes().to_vec()
+            }
+            Self::Accept(fd) => {
+                let result = net.accept(fd);
+                created = result.as_ref().ok().map(|(fd, _)| *fd);
+                accept_result(result)
+            }
+            Self::RecvFrom(fd, len) => recv_result(
+                net.recvfrom(
+                    fd,
+                    usize::try_from(len)
+                        .unwrap_or(0)
+                        .min(HOST_CALL_MAX - RECVFROM_HDR - 1),
+                ),
+            ),
+            Self::Shutdown(fd, how) => ret(net.shutdown(fd, how), |()| 0).to_le_bytes().to_vec(),
+            Self::Disconnect(fd) => ret(net.disconnect(fd), |()| 0).to_le_bytes().to_vec(),
+            Self::PeerName(fd) => ret_vec(net.peer_addr(fd).map(|sa| addr_result(&sa))),
+            Self::SockName(fd) => ret_vec(net.local_addr(fd).map(|sa| addr_result(&sa))),
+            Self::GetSockOpt(fd, level, option) => ret(net.getsockopt(fd, level, option), |v| v)
+                .to_le_bytes()
+                .to_vec(),
+            Self::SetSockOpt(fd, level, option, value) => {
+                ret(net.setsockopt(fd, level, option, value), |()| 0)
+                    .to_le_bytes()
+                    .to_vec()
+            }
+            Self::Close(fd) => ret(net.close(fd), |()| 0).to_le_bytes().to_vec(),
+            Self::Poll(entries) => {
+                let (count, events) = net.poll(&entries, 0);
+                let mut bytes = count.to_le_bytes().to_vec();
+                for event in events {
+                    bytes.extend_from_slice(&event.to_le_bytes());
+                }
+                bytes
+            }
+        };
+        let mut reply = vec![crate::HOST_CALL_OK];
+        reply.extend(bytes);
+        (reply, created)
+    }
+}
+
+fn accept_result(result: Res<(i32, Option<SocketAddr>)>) -> Vec<u8> {
+    ret_vec(result.map(|(fd, peer)| {
+        let mut buf = fd.to_le_bytes().to_vec();
+        if let Some(peer) = peer {
+            pack_addr(&mut buf, &peer);
+        }
+        buf
+    }))
+}
+
+fn recv_result(result: Res<(Vec<u8>, Option<SocketAddr>)>) -> Vec<u8> {
+    ret_vec(result.map(|(data, from)| {
+        let mut buf = Vec::with_capacity(32 + data.len());
+        buf.extend((data.len() as i32).to_le_bytes());
+        match from {
+            Some(sa) => pack_addr(&mut buf, &sa),
+            None => pack_no_addr(&mut buf),
+        }
+        buf.extend_from_slice(&data);
+        buf
+    }))
 }
 
 impl AsyncRequest {
@@ -1769,6 +1959,7 @@ impl AsyncRequest {
             Self::Connect(..) => "batch net_connect_async",
             Self::SendTo(..) => "batch net_sendto_async",
             Self::Send(..) => "batch net_send_async",
+            Self::Socket(request) => request.profile_label(),
         }
     }
 
@@ -1777,6 +1968,9 @@ impl AsyncRequest {
         params: Vec<hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue>,
     ) -> anyhow::Result<Self> {
         use hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue as P;
+        if !name.ends_with("_async") {
+            return SocketRequest::decode(name, params).map(Self::Socket);
+        }
         let mut params = params.into_iter();
         let request = match name {
             "net_wait_async" => Self::Wait,
@@ -1823,6 +2017,7 @@ impl Net {
         self: &Arc<Self>,
         request: AsyncRequest,
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        profile: &Arc<crate::profile::Profile>,
     ) -> Vec<u8> {
         match request {
             AsyncRequest::Wait => self.wait_reply(inbox),
@@ -1839,6 +2034,51 @@ impl Net {
                 }
             }
             AsyncRequest::Send(fd, data) => self.send_reply(fd, data, inbox),
+            AsyncRequest::Socket(request) => {
+                let closing = match &request {
+                    SocketRequest::Close(fd) => Some(*fd),
+                    _ => None,
+                };
+                let creates_socket = matches!(
+                    request,
+                    SocketRequest::Socket(..) | SocketRequest::Accept(..)
+                );
+                let socket =
+                    (creates_socket || closing.is_some()).then(|| Arc::new(Mutex::new(closing)));
+                let owned = socket.clone();
+                let net = self.clone();
+                let cleanup_net = self.clone();
+                let profile = profile.clone();
+                let reply = async move {
+                    let (reply, fd) =
+                        profile.time(request.profile_label(), || request.execute(&net));
+                    if creates_socket && let Some(owned) = owned {
+                        *owned.lock().unwrap() = fd;
+                    }
+                    reply
+                };
+                let cleanup = move || {
+                    if let Some(socket) = socket
+                        && let Some(fd) = *socket.lock().unwrap()
+                        && let Err(error) = cleanup_net.close(fd)
+                        && error != errno::EBADF
+                    {
+                        tracing::warn!(fd, error, "failed to close an undelivered socket");
+                    }
+                };
+                let id = if creates_socket || closing.is_some() {
+                    inbox.lock().unwrap().submit_owned_reply(reply, cleanup)
+                } else {
+                    inbox.lock().unwrap().submit_reply(reply)
+                };
+                match id {
+                    Ok(id) => crate::async_calls::pending_reply(id),
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot queue socket operation");
+                        int_reply(-errno::ENOBUFS)
+                    }
+                }
+            }
         }
     }
 }
@@ -1856,6 +2096,14 @@ pub(crate) fn register(
     inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
 ) -> hyperlight_host::Result<()> {
     let net = net.clone();
+    target.register_host_function(
+        "AsyncHostSocketVersion",
+        || -> hyperlight_host::Result<u64> { Ok(1) },
+    )?;
+    target.register_host_function(
+        "AsyncHostSocketControlVersion",
+        || -> hyperlight_host::Result<u64> { Ok(1) },
+    )?;
 
     let n = net.clone();
     let pending = inbox.clone();
@@ -1864,7 +2112,7 @@ pub(crate) fn register(
         "net_wait_async",
         move || -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_wait_async");
-            Ok(n.async_reply(AsyncRequest::Wait, &pending))
+            Ok(n.async_reply(AsyncRequest::Wait, &pending, &prof))
         },
     )?;
 
@@ -1875,7 +2123,11 @@ pub(crate) fn register(
         "net_connect_async",
         move |fd: i32, family: i32, addr: String, port: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_connect_async");
-            Ok(n.async_reply(AsyncRequest::Connect(fd, family, addr, port), &pending))
+            Ok(n.async_reply(
+                AsyncRequest::Connect(fd, family, addr, port),
+                &pending,
+                &prof,
+            ))
         },
     )?;
     let n = net.clone();
@@ -1890,7 +2142,11 @@ pub(crate) fn register(
               port: i32|
               -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_sendto_async");
-            Ok(n.async_reply(AsyncRequest::SendTo(fd, data, family, addr, port), &pending))
+            Ok(n.async_reply(
+                AsyncRequest::SendTo(fd, data, family, addr, port),
+                &pending,
+                &prof,
+            ))
         },
     )?;
 
@@ -1901,7 +2157,7 @@ pub(crate) fn register(
         "net_send_async",
         move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_send_async");
-            Ok(n.async_reply(AsyncRequest::Send(fd, data), &pending))
+            Ok(n.async_reply(AsyncRequest::Send(fd, data), &pending, &prof))
         },
     )?;
 
@@ -1948,14 +2204,7 @@ pub(crate) fn register(
         "net_accept",
         move |fd: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_accept");
-            Ok(ret_vec(n.accept(fd).map(|(new_fd, peer)| {
-                let mut buf = Vec::with_capacity(32);
-                buf.extend(new_fd.to_le_bytes());
-                if let Some(peer) = peer {
-                    pack_addr(&mut buf, &peer);
-                }
-                buf
-            })))
+            Ok(accept_result(n.accept(fd)))
         },
     )?;
 
@@ -2011,16 +2260,7 @@ pub(crate) fn register(
         move |fd: i32, len: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_recvfrom");
             let len = usize::try_from(len).unwrap_or(0);
-            Ok(ret_vec(n.recvfrom(fd, len).map(|(data, from)| {
-                let mut buf = Vec::with_capacity(32 + data.len());
-                buf.extend((data.len() as i32).to_le_bytes());
-                match from {
-                    Some(sa) => pack_addr(&mut buf, &sa),
-                    None => pack_no_addr(&mut buf),
-                }
-                buf.extend_from_slice(&data);
-                buf
-            })))
+            Ok(recv_result(n.recvfrom(fd, len)))
         },
     )?;
 
@@ -2253,6 +2493,123 @@ mod tests {
 
     fn udp(net: &Net) -> i32 {
         net.socket(AF_INET, SOCK_DGRAM, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn batched_socket_resources_are_owned_until_delivery() {
+        for accept in [false, true] {
+            for outcome in ["unpolled", "cancel", "clear", "drop", "deliver"] {
+                let net = open_net();
+                let listener = tcp(&net);
+                net.bind(listener, loopback(0)).unwrap();
+                net.listen(listener, 1).unwrap();
+                let _peer =
+                    std::net::TcpStream::connect(net.local_addr(listener).unwrap()).unwrap();
+                let baseline = net.table().sockets.len();
+                let mut engine = PendingCalls::default();
+                engine.inbox.lock().unwrap().negotiated = true;
+                let request = if accept {
+                    SocketRequest::Accept(listener)
+                } else {
+                    SocketRequest::Socket(AF_INET, SOCK_STREAM, 0)
+                };
+                let reply = net.async_reply(
+                    AsyncRequest::Socket(request),
+                    &engine.inbox,
+                    &crate::profile::Profile::new(),
+                );
+                assert_eq!(reply[0], 2);
+                let id = u64::from_le_bytes(reply[1..].try_into().unwrap());
+                assert_eq!(
+                    net.table().sockets.len(),
+                    baseline,
+                    "submission must be lazy"
+                );
+                if outcome == "unpolled" {
+                    engine.inbox.lock().unwrap().cancel(id);
+                    engine.clear();
+                    assert_eq!(net.table().sockets.len(), baseline);
+                    continue;
+                }
+                assert_eq!(
+                    poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
+                    Wake::Calls
+                );
+                let bytes = engine.take_batch();
+                let fd = i32::from_le_bytes(bytes[21..25].try_into().unwrap());
+                assert!(fd >= 0);
+                assert_eq!(net.table().sockets.len(), baseline + 1);
+                match outcome {
+                    "cancel" => engine.inbox.lock().unwrap().cancel(id),
+                    "clear" => engine.clear(),
+                    "drop" => drop(engine),
+                    "deliver" => {
+                        engine.delivered();
+                        engine.clear();
+                        assert_eq!(net.table().sockets.len(), baseline + 1);
+                        net.close(fd).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(net.table().sockets.len(), baseline, "{accept} {outcome}");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_socket_arguments_are_validated_before_execution() {
+        use hyperlight_host::func::ParameterValue as P;
+        for (name, params) in [
+            ("net_socket", vec![P::Int(AF_INET), P::Int(SOCK_STREAM)]),
+            ("net_accept", vec![P::String("3".into())]),
+            ("net_recvfrom", vec![P::Int(3), P::Int(10), P::Int(1)]),
+            ("net_close", vec![P::String("3".into())]),
+            ("net_poll", vec![P::VecBytes(vec![]), P::Int(1)]),
+        ] {
+            assert!(SocketRequest::decode(name, params).is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_close_releases_even_when_cancelled_before_polling() {
+        for polled in [false, true] {
+            let net = open_net();
+            let fd = tcp(&net);
+            let mut engine = PendingCalls::default();
+            engine.inbox.lock().unwrap().negotiated = true;
+            let reply = net.async_reply(
+                AsyncRequest::Socket(SocketRequest::Close(fd)),
+                &engine.inbox,
+                &crate::profile::Profile::new(),
+            );
+            let id = u64::from_le_bytes(reply[1..].try_into().unwrap());
+            if polled {
+                poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
+            }
+            engine.inbox.lock().unwrap().cancel(id);
+            assert!(!net.table().sockets.contains_key(&fd));
+            engine.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_readiness_can_be_replaced_before_aborted_future_is_polled() {
+        let net = open_net();
+        let fd = udp(&net);
+        net.bind(fd, loopback(0)).unwrap();
+        net.poll(&[(fd, POLLIN)], 0);
+        let mut engine = PendingCalls::default();
+        engine.inbox.lock().unwrap().negotiated = true;
+        let first = net.wait_reply(&engine.inbox);
+        let id = u64::from_le_bytes(first[1..].try_into().unwrap());
+        assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
+        engine.inbox.lock().unwrap().cancel(id);
+        let next = net.wait_reply(&engine.inbox);
+        assert_eq!(next[0], 2);
+        assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
+        assert!(net.async_waiting.load(Ordering::Relaxed));
+        engine.clear();
+        assert!(!net.async_waiting.load(Ordering::Relaxed));
     }
 
     async fn wait_network(net: &Arc<Net>) -> std::io::Result<()> {

@@ -230,12 +230,16 @@ async fn restore_keeps_a_busy_mount_the_host_no_longer_serves() {
         .mount(Mount::rw(&share, "/mnt/share"))
         .boot()
         .unwrap();
+    // Finish opening before parking: opening itself can now yield for hostfs.
+    saved
+        .run("f = open('/mnt/share/late.txt', 'w')")
+        .await
+        .unwrap();
     // A call parked with a file open on the mount.
     saved
         .submit(
             r#"
 import time
-f = open('/mnt/share/late.txt', 'w')
 time.sleep(0.3)
 try:
     f.write('late')
@@ -284,11 +288,11 @@ async fn a_busy_mount_never_reaches_the_directory_that_took_its_index() {
         .mount(Mount::rw(&a, "/mnt/a"))
         .boot()
         .unwrap();
+    saved.run("f = open('/mnt/a/late.txt', 'w')").await.unwrap();
     saved
         .submit(
             r#"
 import time
-f = open('/mnt/a/late.txt', 'w')
 time.sleep(0.3)
 try:
     f.write('late')

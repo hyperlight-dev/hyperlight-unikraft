@@ -57,6 +57,126 @@ time.sleep(0.001)
 }
 
 #[tokio::test]
+async fn process_exit_batches_cancellation_across_queue_capacity() {
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let pending = senders.clone();
+    let started = senders.clone();
+    let mut sandbox = python()
+        .profile(true)
+        .host_function("started", move |_| {
+            Ok(started.lock().unwrap().len().to_string())
+        })
+        .async_host_function("wait", move |_| {
+            let (send, receive) = futures::channel::oneshot::channel::<()>();
+            pending.lock().unwrap().push(send);
+            async move {
+                receive.await.map_err(|error| error.to_string())?;
+                Ok("null".into())
+            }
+        })
+        .boot()
+        .unwrap();
+    let child = serde_json::to_string(&format!(
+        "{RAW_HOST_CALL}\n\
+         threads = [threading.Thread(target=lambda: raw_call('wait')) for _ in range(70)]\n\
+         for t in threads: t.start()\n\
+         for t in threads: t.join()\n"
+    ))
+    .unwrap();
+    sandbox.profile().reset();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sandbox.run(format!(
+            r#"{RAW_HOST_CALL}
+import signal, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", {child}])
+while raw_call("started") != b"70":
+    time.sleep(0.001)
+child.kill()
+assert child.wait() == -signal.SIGKILL
+time.sleep(0.001)
+"#
+        )),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let senders = senders.lock().unwrap();
+    assert_eq!(senders.len(), 70);
+    assert!(senders.iter().all(|send| send.is_canceled()));
+    let report = sandbox.profile().report();
+    assert!(!report.contains("host CancelAsyncHostCall "), "{report}");
+    assert!(report.contains("host AsyncHostCallBatch "), "{report}");
+    assert!(report.contains("halt submissions "), "{report}");
+}
+
+#[tokio::test]
+async fn terminal_queries_preserve_guest_results() {
+    let mut sandbox = python().profile(true).boot().unwrap();
+    sandbox.profile().reset();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sandbox.run(
+            r#"
+import errno, os, termios, threading
+errors = []
+def terminal(fd):
+    try:
+        assert not os.isatty(fd)
+        try:
+            termios.tcgetattr(fd)
+            raise AssertionError("expected ENOTTY")
+        except termios.error as e:
+            assert e.args[0] == errno.ENOTTY, e
+    except BaseException as e:
+        errors.append(str(e))
+threads = [threading.Thread(target=terminal, args=(fd,)) for fd in (0, 1, 2)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+assert not errors, errors
+"#,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_or_else(|error| panic!("{error}: {}", sandbox.drain_output()));
+    let report = sandbox.profile().report();
+    assert!(report.contains("batch ConsoleIsTerminal "), "{report}");
+    assert!(!report.contains("host ConsoleIsTerminal "), "{report}");
+}
+
+// Override the kernel to exercise the host entropy driver on x86 as well.
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    ignore = "requires HLUK_TEST_HOST_ENTROPY_KERNEL with CONFIG_HYPERLIGHT_RANDOM=y"
+)]
+#[tokio::test]
+async fn runtime_host_entropy_uses_batched_completions() {
+    let builder = python().profile(true);
+    let builder = match std::env::var_os("HLUK_TEST_HOST_ENTROPY_KERNEL") {
+        Some(kernel) => builder.kernel(kernel),
+        None => builder,
+    };
+    let mut sandbox = builder.boot().unwrap();
+    sandbox.profile().reset();
+    sandbox
+        .run(
+            r#"
+with open("/dev/hwrng", "rb", buffering=0) as entropy:
+    first = entropy.read(768)
+    second = entropy.read(768)
+assert len(first) == len(second) == 768
+assert first != second
+"#,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{error}: {}", sandbox.drain_output()));
+    let report = sandbox.profile().report();
+    assert!(report.contains("batch GetRandomBytes "), "{report}");
+    assert!(!report.contains("host GetRandomBytes "), "{report}");
+}
+
+#[tokio::test]
 async fn concurrent_waitpid_waiters_receive_their_own_notifications() {
     let mut sandbox = python().boot().unwrap();
     let script = r#"
@@ -93,7 +213,7 @@ for thread in threads:
 }
 
 #[tokio::test]
-async fn async_values_errors_and_sync_fast_path() {
+async fn async_and_sync_values_and_errors_share_completions() {
     let mut sandbox = python()
         .host_function("sync", |_| Ok("42".into()))
         .async_host_function("later", |args| async move {
@@ -103,7 +223,6 @@ async fn async_values_errors_and_sync_fast_path() {
         .async_host_function("fail", |_| async { Err("async failure".into()) })
         .boot()
         .unwrap();
-    // A synchronous call does not become async merely by registering an async handler.
     sandbox
         .run("import hyperlight; assert hyperlight.call('sync') == 42")
         .await
@@ -178,7 +297,7 @@ assert not errors, errors
     for label in [
         "batch net_connect_async ",
         "batch net_sendto_async ",
-        "host net_wait_async ",
+        "batch net_wait_async ",
         "entry step_async ",
     ] {
         assert!(report.contains(label), "{report}");
@@ -206,13 +325,22 @@ fn synchronous_setup_and_restore_queue_network_waits_for_async_driving() {
         .listen_ports(hyperlight_unikraft::ListenPorts::from_ports([port]))
         .boot()
         .unwrap();
-    sandbox
-        .submit(format!(
+    let setup_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    setup_runtime
+        .block_on(sandbox.run(format!(
             "import socket\ns = socket.socket(); s.bind(('127.0.0.1', {port})); s.listen(1)\n\
-         print(s.getsockname()[1], flush=True)\n\
-         c, _ = s.accept()\nassert c.recv(4) == b'ping'\nc.sendall(b'pong')\n\
-         c.close(); s.close()"
-        ))
+         print(s.getsockname()[1], flush=True)"
+        )))
+        .unwrap();
+    drop(setup_runtime);
+    sandbox
+        .submit(
+            "c, _ = s.accept()\nassert c.recv(4) == b'ping'\nc.sendall(b'pong')\n\
+         c.close(); s.close()",
+        )
         .unwrap();
     assert_eq!(sandbox.drain_output().trim().parse::<u16>().unwrap(), port);
     sandbox.snapshot().unwrap();
@@ -319,11 +447,18 @@ async fn backpressured_send_leaves_executor_and_host_calls_runnable() {
         .boot()
         .unwrap();
     sandbox
-        .submit(format!(
+        .run(format!(
             r#"
 import socket, threading, hyperlight
 s = socket.create_connection(("127.0.0.1", {port}))
 s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+"#
+        ))
+        .await
+        .unwrap();
+    sandbox
+        .submit(
+            r#"
 errors = []
 def send():
     try:
@@ -337,8 +472,8 @@ t.start()
 hyperlight.call("release_reader")
 t.join()
 assert not errors, errors
-"#
-        ))
+"#,
+        )
         .unwrap();
     let (mut peer, _) = listener.accept().unwrap();
     let reader = std::thread::spawn(move || {
@@ -582,7 +717,15 @@ os.close(fd)
             .split_whitespace()
             .next()
             .unwrap();
-        assert_eq!(submissions, "3", "{report}");
+        assert_eq!(submissions, "2", "{report}");
+        let yields = report
+            .lines()
+            .find_map(|line| line.strip_prefix("halt submissions "))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(yields, "1", "{report}");
         sandbox.snapshot().unwrap();
     }
 }
@@ -613,7 +756,11 @@ os.close(fd)
     );
     sandbox.run(code).await.unwrap();
     let report = sandbox.profile().report();
-    for (label, expected) in [("host AsyncHostCallBatch ", "4"), ("host HostCall ", "1")] {
+    for (label, expected) in [
+        ("host AsyncHostCallBatch ", "3"),
+        ("halt submissions ", "1"),
+        ("host HostCall ", "1"),
+    ] {
         let count = report
             .lines()
             .find_map(|line| line.strip_prefix(label))
@@ -626,7 +773,50 @@ os.close(fd)
 }
 
 #[tokio::test]
-async fn restore_refreshes_batched_names_when_a_handler_becomes_synchronous() {
+async fn yielding_batches_preserve_call_results_and_split_oversized_envelopes() {
+    let mut sandbox = python()
+        .profile(true)
+        .async_host_function("echo", |args| async move { Ok(args) })
+        .boot()
+        .unwrap();
+    sandbox
+        .run(format!(
+            r#"{RAW_HOST_CALL}
+results = []
+def worker():
+    results.append(raw_call("echo", b"x" * 40000, capacity=69616))
+def launch(size):
+    global thread
+    thread = threading.Thread(target=worker)
+    thread.start()
+    return "r" * size
+"#
+        ))
+        .await
+        .unwrap();
+    for (size, combined) in [(10, true), (60000, false), (69614, false)] {
+        sandbox.profile().reset();
+        let result = sandbox.call("launch", &size.to_string()).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&result).unwrap(),
+            "r".repeat(size)
+        );
+        let report = sandbox.profile().report();
+        assert_eq!(report.contains("halt submissions "), combined, "{report}");
+        assert_eq!(
+            report.contains("host AsyncHostCallBatch "),
+            !combined,
+            "{report}"
+        );
+        sandbox
+            .run("thread.join()\nassert results.pop() == b'x' * 40000")
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restore_keeps_batching_when_a_handler_becomes_synchronous() {
     let mut sandbox = python()
         .async_host_function("value", |_| async { Ok("1".into()) })
         .boot()
@@ -648,9 +838,9 @@ async fn restore_refreshes_batched_names_when_a_handler_becomes_synchronous() {
         .await
         .unwrap();
     let report = restored.profile().report();
-    assert!(report.contains("host HostCall "), "{report}");
-    assert!(!report.contains("host AsyncHostCallBatch "), "{report}");
-    assert!(!report.contains("entry step"), "{report}");
+    assert!(!report.contains("host HostCall "), "{report}");
+    assert!(report.contains("halt submissions "), "{report}");
+    assert!(report.contains("entry step_async "), "{report}");
 }
 
 #[tokio::test]
@@ -745,7 +935,7 @@ async fn dropping_run_with_only_a_guest_timer_also_poisons() {
 }
 
 #[tokio::test]
-async fn ready_completions_share_an_entry_and_sync_calls_do_not_yield() {
+async fn ready_sync_and_async_completions_share_the_batch_path() {
     let mut sandbox = python()
         .profile(true)
         .host_function("sync", |_| Ok("1".into()))
@@ -758,24 +948,47 @@ async fn ready_completions_share_an_entry_and_sync_calls_do_not_yield() {
         .await
         .unwrap();
     let sync = sandbox.profile().report();
-    assert!(!sync.contains("entry step"), "{sync}");
+    assert!(sync.contains("entry step_async "), "{sync}");
+    assert!(!sync.contains("host HostCall "), "{sync}");
     let calls = sync
         .lines()
-        .find_map(|line| line.strip_prefix("host HostCall "))
+        .find_map(|line| line.strip_prefix("halt submissions "))
         .unwrap()
         .split_whitespace()
         .next()
         .unwrap();
     assert_eq!(calls, "10", "{sync}");
 
+    // Both entries halt with a return value, without any host-call exits.
+    sandbox.profile().reset();
+    sandbox.run("hyperlight.call('ready')").await.unwrap();
+    let single = sandbox.profile().report();
+    for prefix in ["entry Exec ", "entry step_async "] {
+        let fields: Vec<_> = single
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(fields[0], "1", "{single}");
+        assert_eq!(fields.last(), Some(&"0.0"), "{single}");
+    }
+    assert!(!single.contains("host AsyncHostCallBatch "), "{single}");
+    assert!(
+        !single.contains("host AsyncHostCallBatchYield "),
+        "{single}"
+    );
+    assert!(!single.contains("host Yield "), "{single}");
+
     sandbox.profile().reset();
     let code = format!(
         r#"{RAW_HOST_CALL}
 results = []
-threads = [threading.Thread(target=lambda: results.append(raw_call("ready"))) for _ in range(2)]
+threads = [threading.Thread(target=lambda name=name: results.append(raw_call(name)))
+           for name in ("sync", "ready")]
 for t in threads: t.start()
 for t in threads: t.join()
-assert results == [b"2", b"2"], results
+assert sorted(results) == [b"1", b"2"], results
 os.close(fd)
 "#
     );
@@ -792,12 +1005,13 @@ os.close(fd)
     assert!(!profile.contains("host HostCall "), "{profile}");
     let submissions = profile
         .lines()
-        .find_map(|line| line.strip_prefix("host AsyncHostCallBatch "))
+        .find_map(|line| line.strip_prefix("halt submissions "))
         .unwrap()
         .split_whitespace()
         .next()
         .unwrap();
     assert_eq!(submissions, "1", "{profile}");
+    assert!(!profile.contains("host AsyncHostCallBatch "), "{profile}");
 }
 
 #[tokio::test]
@@ -968,7 +1182,7 @@ async fn scheduler_timers_keep_stable_entry_and_exit_counts() {
     sandbox.run(script).await.unwrap();
     let asynchronous = sandbox.profile().report();
     let counts = |report: &str| {
-        ["entry Exec ", "entry step ", "host Yield "].map(|prefix| {
+        ["entry Exec ", "entry step "].map(|prefix| {
             let row = report
                 .lines()
                 .find_map(|line| line.strip_prefix(prefix))
@@ -989,6 +1203,11 @@ async fn scheduler_timers_keep_stable_entry_and_exit_counts() {
         "{first}\n{asynchronous}"
     );
     assert_eq!(counts(&asynchronous)[1].0, 3);
+    assert!(
+        counts(&asynchronous).iter().all(|(_, exits)| *exits == 0.0),
+        "{asynchronous}"
+    );
+    assert!(!asynchronous.contains("host Yield "), "{asynchronous}");
     assert!(!asynchronous.contains("entry step_async"), "{asynchronous}");
 }
 
@@ -999,19 +1218,20 @@ async fn timer_snapshots_restore_between_async_steps() {
     let mut sandbox = python().boot().unwrap();
     let idle = sandbox.snapshot().unwrap();
     sandbox
-        .submit("import time; time.sleep(0.03); print('first'); time.sleep(0.1); print('second')")
+        .submit("import time; time.sleep(0.03); stage = 'first'; time.sleep(0.1); stage = 'second'")
         .unwrap();
     assert!(matches!(
         sandbox.step().await.unwrap(),
         Yield::Blocked { .. }
     ));
-    assert!(sandbox.drain_output().contains("first"));
     // A scheduler timer alone must not trigger the async host-call snapshot restriction.
     let sleeping = sandbox.snapshot().unwrap();
     assert_eq!(sandbox.step().await.unwrap(), Yield::CallDone);
+    sandbox.run("print(stage)").await.unwrap();
     assert!(sandbox.drain_output().contains("second"));
     sandbox.restore(sleeping).unwrap();
     assert_eq!(sandbox.step().await.unwrap(), Yield::CallDone);
+    sandbox.run("print(stage)").await.unwrap();
     assert!(sandbox.drain_output().contains("second"));
     sandbox.restore(idle).unwrap();
     assert_eq!(

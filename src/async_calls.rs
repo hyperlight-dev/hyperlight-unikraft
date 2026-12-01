@@ -29,7 +29,8 @@ enum CompletionEvent {
     Timer(Instant),
     Failed(std::io::Error),
 }
-type Operation = Abortable<BoxFuture<'static, CompletionEvent>>;
+type Operation = BoxFuture<'static, Result<CompletionEvent, futures::future::Aborted>>;
+pub(crate) const GUEST_ID_BIT: u64 = 1 << 63;
 
 struct Timer {
     deadline: Instant,
@@ -45,6 +46,19 @@ pub(crate) enum Wake {
 pub(crate) type Handler =
     Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
+struct CancelCleanup(
+    Option<Box<dyn FnOnce() + Send>>,
+    Option<Box<dyn FnOnce() + Send>>,
+);
+
+impl Drop for CancelCleanup {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub negotiated: bool,
@@ -52,20 +66,74 @@ pub(crate) struct Inbox {
     next_id: u64,
     outstanding: HashMap<u64, AbortHandle>,
     queued: Vec<(u64, Operation)>,
+    cleanup: HashMap<u64, CancelCleanup>,
 }
 
 impl Inbox {
     pub(crate) fn check_capacity(&self, count: usize) -> Result<(), String> {
+        self.check_capacity_after_cancel(count, &[])
+    }
+
+    pub(crate) fn check_capacity_after_cancel(
+        &self,
+        count: usize,
+        cancelled: &[u64],
+    ) -> Result<(), String> {
         if !self.negotiated {
             return Err("the kernel does not support async host calls version 1".into());
         }
-        if count > MAX_PENDING - self.outstanding.len() {
+        let released = cancelled
+            .iter()
+            .filter(|id| self.outstanding.contains_key(id))
+            .count();
+        if count > MAX_PENDING - self.outstanding.len() + released {
             return Err("too many outstanding async host calls".into());
         }
         self.next_id
             .checked_add(count as u64)
+            .filter(|id| *id < GUEST_ID_BIT)
             .ok_or("async request IDs exhausted")?;
         Ok(())
+    }
+
+    pub(crate) fn check_guest_ids(&self, ids: &[u64]) -> Result<(), String> {
+        for (index, id) in ids.iter().enumerate() {
+            if id & GUEST_ID_BIT == 0
+                || ids[..index].contains(id)
+                || self.outstanding.contains_key(id)
+            {
+                return Err("invalid or duplicate guest request ID".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Halt-return submissions already have IDs in the guest. Keep the same
+    /// abort/cleanup ownership while translating the newly queued completion.
+    pub(crate) fn bind_guest_id(&mut self, id: u64, guest_id: u64) {
+        let index = self
+            .queued
+            .iter()
+            .position(|(queued, _)| *queued == id)
+            .expect("new submission must be queued");
+        let (_, operation) = self.queued.swap_remove(index);
+        self.queued.push((
+            guest_id,
+            Box::pin(async move {
+                Ok(match operation.await? {
+                    CompletionEvent::Call(_, reply) => CompletionEvent::Call(guest_id, reply),
+                    event => event,
+                })
+            }),
+        ));
+        let abort = self
+            .outstanding
+            .remove(&id)
+            .expect("new submission must be outstanding");
+        self.outstanding.insert(guest_id, abort);
+        if let Some(cleanup) = self.cleanup.remove(&id) {
+            self.cleanup.insert(guest_id, cleanup);
+        }
     }
 
     pub fn submit(&mut self, name: String, args: String, handler: Handler) -> Result<u64, String> {
@@ -91,8 +159,8 @@ impl Inbox {
         self.next_id = id;
         let (abort, registration) = AbortHandle::new_pair();
         self.outstanding.insert(id, abort);
-        let operation: Operation = Abortable::new(
-            Box::pin(async move {
+        let operation: Operation = Box::pin(Abortable::new(
+            async move {
                 match reply.await {
                     Ok(reply) if reply.len() <= HOST_CALL_MAX => CompletionEvent::Call(id, reply),
                     Ok(reply) => CompletionEvent::Failed(std::io::Error::new(
@@ -104,9 +172,9 @@ impl Inbox {
                     )),
                     Err(error) => CompletionEvent::Failed(error),
                 }
-            }),
+            },
             registration,
-        );
+        ));
         self.queued.push((id, operation));
         Ok(id)
     }
@@ -115,11 +183,44 @@ impl Inbox {
         !self.outstanding.is_empty()
     }
 
+    /// Keep newly created resources owned until the guest consumes the reply.
+    pub fn submit_owned_reply(
+        &mut self,
+        reply: impl std::future::Future<Output = Vec<u8>> + Send + 'static,
+        cleanup: impl FnOnce() + Send + 'static,
+    ) -> Result<u64, String> {
+        let cleanup = CancelCleanup(Some(Box::new(cleanup)), None);
+        let id = self.submit_reply(reply)?;
+        self.cleanup.insert(id, cleanup);
+        Ok(id)
+    }
+
+    pub fn submit_tracked_reply(
+        &mut self,
+        reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+        cancelled: impl FnOnce() + Send + 'static,
+        delivered: impl FnOnce() + Send + 'static,
+    ) -> Result<u64, String> {
+        let cleanup = CancelCleanup(Some(Box::new(cancelled)), Some(Box::new(delivered)));
+        let id = self.submit_fallible_reply(reply)?;
+        self.cleanup.insert(id, cleanup);
+        Ok(id)
+    }
+
     pub fn cancel(&mut self, id: u64) {
         if let Some(abort) = self.outstanding.remove(&id) {
             abort.abort();
             self.queued.retain(|(queued_id, _)| *queued_id != id);
+            self.cleanup.remove(&id);
         }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for (_, abort) in self.outstanding.drain() {
+            abort.abort();
+        }
+        self.queued.clear();
+        self.cleanup.clear();
     }
 }
 
@@ -163,13 +264,13 @@ impl PendingCalls {
         }
         if let Some(at) = deadline {
             let (abort, registration) = AbortHandle::new_pair();
-            let timer: Operation = Abortable::new(
-                Box::pin(async move {
+            let timer: Operation = Box::pin(Abortable::new(
+                async move {
                     crate::timer::sleep_until(at).await;
                     CompletionEvent::Timer(at)
-                }),
+                },
                 registration,
-            );
+            ));
             self.running.push(timer);
             self.timer = Some(Timer {
                 deadline: at,
@@ -249,6 +350,12 @@ impl PendingCalls {
         let mut inbox = self.inbox.lock().unwrap();
         for id in self.batch_ids.drain(..) {
             inbox.outstanding.remove(&id);
+            if let Some(mut cleanup) = inbox.cleanup.remove(&id) {
+                cleanup.0.take();
+                if let Some(delivered) = cleanup.1.take() {
+                    delivered();
+                }
+            }
         }
         self.batch.clear();
     }
@@ -258,9 +365,7 @@ impl PendingCalls {
         self.running.clear();
         self.batch.clear();
         self.batch_ids.clear();
-        let mut inbox = self.inbox.lock().unwrap();
-        inbox.queued.clear();
-        inbox.outstanding.clear();
+        self.inbox.lock().unwrap().clear();
     }
 }
 
@@ -269,6 +374,66 @@ mod tests {
     use super::*;
     use futures::{FutureExt, future::poll_fn};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn guest_ids_preserve_cancellation_and_delivery_ownership() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut engine = engine();
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        for (index, cancel) in [true, false].into_iter().enumerate() {
+            let c = cancelled.clone();
+            let d = delivered.clone();
+            let guest_id = GUEST_ID_BIT + index as u64 + 1;
+            {
+                let mut inbox = engine.inbox.lock().unwrap();
+                let host_id = inbox
+                    .submit_tracked_reply(
+                        async { Ok(vec![0, b'x']) },
+                        move || {
+                            c.fetch_add(1, Ordering::Relaxed);
+                        },
+                        move || {
+                            d.fetch_add(1, Ordering::Relaxed);
+                        },
+                    )
+                    .unwrap();
+                assert!(inbox.check_guest_ids(&[host_id]).is_err());
+                assert!(inbox.check_guest_ids(&[guest_id, guest_id]).is_err());
+                inbox.check_guest_ids(&[guest_id]).unwrap();
+                inbox.bind_guest_id(host_id, guest_id);
+                assert!(inbox.check_guest_ids(&[guest_id]).is_err());
+                if cancel {
+                    inbox.cancel(guest_id);
+                }
+            }
+            if !cancel {
+                assert_eq!(
+                    poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
+                    Wake::Calls
+                );
+                assert_eq!(&engine.batch()[8..16], &guest_id.to_le_bytes());
+                engine.delivered();
+            }
+            assert!(!engine.is_pending());
+            engine
+                .inbox
+                .lock()
+                .unwrap()
+                .check_guest_ids(&[guest_id])
+                .unwrap();
+        }
+        assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(delivered.load(Ordering::Relaxed), 1);
+        engine.clear();
+        engine
+            .inbox
+            .lock()
+            .unwrap()
+            .check_guest_ids(&[GUEST_ID_BIT + 1])
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn timer_replaces_retains_and_cancels_deadlines() {

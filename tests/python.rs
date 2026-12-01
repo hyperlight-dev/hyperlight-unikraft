@@ -1449,6 +1449,190 @@ async fn python_echo_output() {
     }
 }
 
+#[tokio::test]
+async fn python_async_console_preserves_concurrent_bytes_and_stream_order() {
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .echo_output(false)
+        .profile(true)
+        .boot()
+        .unwrap();
+    sandbox.profile().reset();
+    sandbox
+        .run(
+            "import os, threading\n\
+         def write(i):\n\
+         \x20   os.write(1, bytes([65+i]) * 300000)\n\
+         \x20   os.write(2, bytes([97+i]) * 300000)\n\
+         ts = [threading.Thread(target=write, args=(i,)) for i in range(4)]\n\
+         for t in ts: t.start()\n\
+         for t in ts: t.join()\n\
+         os.write(1, b'ONE'); os.write(2, b'TWO'); os.write(1, b'THREE')",
+        )
+        .await
+        .unwrap();
+    let stderr = sandbox.drain_stderr();
+    let output = sandbox.drain_output();
+    assert!(output.ends_with("ONETWOTHREE"));
+    assert!(stderr.ends_with("TWO"));
+    for c in b'A'..=b'D' {
+        assert_eq!(
+            output.bytes().filter(|b| *b == c).count(),
+            300000 + "ONETWOTHREE".bytes().filter(|b| *b == c).count()
+        );
+    }
+    for c in b'a'..=b'd' {
+        assert_eq!(stderr.bytes().filter(|b| *b == c).count(), 300000);
+    }
+    let report = sandbox.profile().report();
+    for name in ["HostWrite", "HostWriteErr"] {
+        assert!(report.contains(&format!("batch {name} ")), "{report}");
+        assert!(!report.contains(&format!("host {name} ")), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn python_pending_stdin_does_not_block_guest_or_executor_or_shutdown() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    if let Ok(mode) = std::env::var("HLUK_TEST_ASYNC_CONSOLE") {
+        let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+            .scratch_mb(256)
+            .echo_output(false)
+            .profile(true)
+            .host_function("progress", |_| {
+                println!("guest-progress");
+                Ok("null".into())
+            })
+            .boot()
+            .unwrap();
+        if mode == "cancel" {
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    sandbox.run("import os; os.read(0, 3)")
+                )
+                .await
+                .is_err()
+            );
+            println!("cancelled");
+            return;
+        }
+        let run = sandbox.run(
+            "import os, threading, time, hyperlight\n\
+             data = []\n\
+             t = threading.Thread(target=lambda: data.append(os.read(0, 3)))\n\
+             t.start(); time.sleep(0.05)\n\
+             os.write(1, b'guest-output'); os.write(2, b'guest-error')\n\
+             hyperlight.call('progress')\n\
+             t.join(); assert data == [b'abc'], data\n\
+             assert os.read(0, 1) == b''",
+        );
+        let progress = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            println!("host-progress");
+        };
+        let (result, ()) = futures::join!(run, progress);
+        result.unwrap();
+        assert_eq!(sandbox.drain_output(), "guest-outputguest-error");
+        assert!(sandbox.profile().report().contains("batch ReadStdin "));
+        return;
+    }
+    for mode in ["read", "cancel"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "python_pending_stdin_does_not_block_guest_or_executor_or_shutdown",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("HLUK_TEST_ASYNC_CONSOLE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut seen = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) => seen.push_str(&line),
+                Err(error) => {
+                    child.kill().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    reader.join().unwrap();
+                    panic!("{mode}: {error}: {seen}; {output:?}");
+                }
+            }
+            if mode == "cancel" && seen.contains("cancelled")
+                || mode == "read"
+                    && seen.contains("guest-progress")
+                    && seen.contains("host-progress")
+            {
+                break;
+            }
+        }
+        if mode == "read" {
+            child.stdin.as_mut().unwrap().write_all(b"abc").unwrap();
+        }
+        child.stdin.take();
+        // Keep draining the test harness output until it exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                reader.join().unwrap();
+                panic!("{mode}: shutdown blocked: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        reader.join().unwrap();
+        assert!(output.status.success(), "{mode}: {seen}; {output:?}");
+    }
+}
+
+#[tokio::test]
+async fn python_killed_console_writer_does_not_hold_output_locks() {
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .echo_output(false)
+        .output_limit(64)
+        .boot()
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sandbox.run(
+            "import subprocess, sys, time\n\
+         child = subprocess.Popen([sys.executable, '-c', \
+         'import os\\nwhile True: os.write(1, b\"x\" * 100000)'])\n\
+         time.sleep(0.05); child.kill(); child.wait()",
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    sandbox.drain_output();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sandbox.run("print('after cancellation', flush=True)"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(sandbox.drain_output(), "after cancellation\n");
+}
+
 /// Children after and from threads, waits, kills, timeouts, sessions and
 /// process groups: what an agent's command runner does with processes.
 /// Over thirty Pythons, one after another, in the image's 256 MiB: each

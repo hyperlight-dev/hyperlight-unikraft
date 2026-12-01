@@ -21,11 +21,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Socket creation, accept, receive, bind/listen, shutdown/disconnect, and
+  socket queries/options use the async batch/completion path. Receive replies
+  have waiter-owned storage; unclaimed new descriptors are closed on
+  cancellation. Listener setup now requires async driving after `submit()`.
+  Close and readiness probes also use batching, with cancellation-safe release
+  and a generation-checked readiness worker. Non-parkable boot/restore paths
+  stay immediate.
+- Normal stdin and stdout/stderr use the shared async engine. Stdin waits no
+  longer block the executor or guest output; cancelled undelivered input is
+  retained. Output preserves submission order and waits for each chunk's
+  acknowledgement. Hyperlight-local stream adapters leave the generic console
+  and TTY libraries unchanged; emergency console output remains immediate.
 - Async host-call submissions are batched at cooperative scheduler idle or
   queue capacity, with bounded owned arguments and existing completion batches.
-  Synchronous application calls and kernel control/filesystem/logging paths
-  remain immediate. Network connect/send submissions may now schedule other
-  guest threads; immediate results resume within the same VM entry.
+  Synchronous user handlers now share this path and run lazily outside VM entry;
+  no per-function batching capability list is needed. Terminal detection and
+  runtime host entropy also batch, and cancellation IDs travel with submissions
+  or yields rather than making individual host calls. Submission envelope
+  version 2 and snapshot contract 13 require matching host/kernel builds and
+  fresh snapshots. Kernel control/logging and
+  entropy seeding remain immediate. Network connect/send submissions may now schedule other
+  guest threads. Idle batches and yield reports now return as guest-call results,
+  eliminating the submission host call and its acknowledgement re-entry without
+  modifying Hyperlight. Guest-assigned IDs preserve cancellation and restore
+  ownership; ready results return through the completion batch. Capacity flushes
+  remain separate and can resume immediate network results in the same VM entry.
+- **Breaking:** `FsBackend` methods return `FsFuture` boxed `Send` futures,
+  awaited directly by the async driver. Only local-directory mounts offload
+  blocking I/O to Tokio. Filesystem calls use the shared submission/completion
+  infrastructure and per-operation guest buffers. Boot and non-parkable paths
+  remain immediate; custom futures that yield there fail with `EAGAIN`.
+  Restore interrupts
+  pending waits; already running backend operations may still finish against
+  their original mounts after cancellation.
 - Hyperlight host and common dependencies now track upstream `main` through Git.
   The kernel and runtime drivers use Postcard calls, replies and logs with the
   16-byte transport header. Rebuild runtime images with the updated drivers;

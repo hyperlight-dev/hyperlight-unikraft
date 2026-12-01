@@ -348,11 +348,16 @@ async fn python_unread_socket_data_does_not_spin() {
         .boot()
         .expect("boot");
     sandbox
-        .submit(
+        .run(
             "import socket, time\n\
              s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
-             s.bind(('0.0.0.0', 18085)); s.listen(1)\n\
-             c, _ = s.accept(); print('accepted', flush=True)\n\
+             s.bind(('0.0.0.0', 18085)); s.listen(1)",
+        )
+        .await
+        .expect("socket setup");
+    sandbox
+        .submit(
+            "c, _ = s.accept(); print('accepted', flush=True)\n\
              time.sleep(2)\n\
              print('read', len(c.recv(1024)), flush=True)",
         )
@@ -443,12 +448,8 @@ async fn python_threads_do_not_extend_the_call() {
         "call waited for the thread"
     );
     assert_eq!(sandbox.drain_output(), "main done\n");
-    while t.elapsed() < Duration::from_millis(1200) {
-        if sandbox.step().await.expect("step") == (Yield::Blocked { until: None }) {
-            break;
-        }
-    }
-    assert_eq!(sandbox.drain_output(), "thread done\n");
+    let (output, _, _) = drive(&mut sandbox, |out| out.contains("thread done\n")).await;
+    assert_eq!(output, "thread done\n");
 }
 
 /// A module-level thread pool keeps idle non-daemon workers alive.  The
@@ -485,7 +486,7 @@ async fn python_thread_left_behind_runs_between_calls() {
             "import threading, time\n",
             "def tick():\n",
             "    for i in range(4):\n",
-            "        print('tick', i, flush=True)\n",
+            "        print(f'tick {i}', flush=True)\n",
             "        time.sleep(0.2)\n",
             "threading.Thread(target=tick, daemon=True).start()\n",
         ))
@@ -493,13 +494,15 @@ async fn python_thread_left_behind_runs_between_calls() {
         .expect("run");
     let t = Instant::now();
     let mut steps = 0;
+    let mut out = sandbox.drain_output();
     while t.elapsed() < Duration::from_millis(1500) {
-        if sandbox.step().await.expect("step") == (Yield::Blocked { until: None }) {
+        sandbox.step().await.expect("step");
+        steps += 1;
+        out.push_str(&sandbox.drain_output());
+        if out.contains("tick 3\n") {
             break;
         }
-        steps += 1;
     }
-    let out = sandbox.drain_output();
     assert!(
         out.contains("tick 3"),
         "thread did not run while parked: {out:?}"
@@ -518,7 +521,7 @@ async fn python_thread_left_behind_survives_restore() {
             "import threading, time\n",
             "def tick():\n",
             "    for i in range(6):\n",
-            "        print('tick', i, flush=True)\n",
+            "        print(f'tick {i}', flush=True)\n",
             "        time.sleep(0.3)\n",
             "threading.Thread(target=tick, daemon=True).start()\n",
         ))
@@ -534,13 +537,7 @@ async fn python_thread_left_behind_survives_restore() {
     checkpoint_to(sandbox, &dir);
 
     let mut sandbox = restore_from(&dir).boot().expect("restore");
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(1800) {
-        if sandbox.step().await.expect("step") == (Yield::Blocked { until: None }) {
-            break;
-        }
-    }
-    let after = sandbox.drain_output();
+    let (after, _, _) = drive(&mut sandbox, |out| out.contains("tick 5\n")).await;
     assert!(
         after.contains("tick 5"),
         "thread did not go on after the restore: {after:?}"
@@ -736,7 +733,7 @@ async fn while_serving<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let (tx, mut rx) = futures::channel::oneshot::channel();
-    let mut output = sandbox.drain_output();
+    let output = String::new();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
@@ -767,19 +764,7 @@ async fn while_serving<T: Send + 'static>(
                 )
             }
             Yield::CallDone => return rx.await.expect("client thread failed"),
-            Yield::Blocked { .. } => {
-                let current = sandbox.drain_output();
-                output.push_str(&current);
-                // Once the guest has sent the whole response, the client can
-                // finish without another VM entry. Do not start a pending step
-                // merely to wait for the client and then cancel it.
-                if current.contains("response sent") {
-                    return tokio::time::timeout(MAX_WALL, rx)
-                        .await
-                        .expect("client did not consume the response")
-                        .expect("client thread failed");
-                }
-            }
+            Yield::Blocked { .. } => {}
         }
     }
 }
@@ -826,6 +811,8 @@ with socketserver.TCPServer(("0.0.0.0", {PORT}), H) as s:
     // The server never returns, so run() would never come back: submit it
     // and keep stepping by hand.
     sandbox.submit(server).expect("submit");
+    let (output, _, done) = drive(&mut sandbox, |out| out.contains("serving")).await;
+    assert!(!done && output.contains("serving"), "{output}");
 
     let body = while_serving(&mut sandbox, || http_get(PORT, "/")).await;
     assert_eq!(
@@ -898,6 +885,8 @@ with socketserver.TCPServer(("0.0.0.0", {PORT}), H) as s:
 "#
     );
     sandbox.submit(server).expect("submit");
+    let (output, _, done) = drive(&mut sandbox, |out| out.contains("serving")).await;
+    assert!(!done && output.contains("serving"), "{output}");
 
     // One keep-alive request; the connection stays open and the server's
     // only thread parks in recv() waiting for the next request on it.
@@ -968,6 +957,8 @@ async fn python_server_large_response_to_slow_reader() {
     ]
     .join("\n");
     sandbox.submit(server).expect("submit");
+    let (output, _, done) = drive(&mut sandbox, |out| out.contains("serving")).await;
+    assert!(!done && output.contains("serving"), "{output}");
 
     let received = while_serving(&mut sandbox, || {
         let mut s = TcpStream::connect(("127.0.0.1", PORT)).expect("connect");
@@ -982,10 +973,14 @@ async fn python_server_large_response_to_slow_reader() {
     })
     .await;
     assert_eq!(received, BODY, "output: {:?}", sandbox.drain_output());
-    // The server finished and closed while the client was still reading,
-    // so its call completed inside `while_serving`; the guest is idle and
-    // takes the next call.
-    assert!(sandbox.drain_output().contains("sent"));
+    // EOF can reach the client before the guest consumes its close/output
+    // completions. Drive those boundaries before starting another call.
+    let mut output = sandbox.drain_output();
+    if !output.contains("sent\n") {
+        output.push_str(&drive(&mut sandbox, |out| out.contains("sent\n")).await.0);
+    }
+    assert!(output.contains("sent\n"));
+    while sandbox.step().await.unwrap() != (Yield::Blocked { until: None }) {}
     sandbox.run("print('again')").await.expect("next call");
     assert!(sandbox.drain_output().contains("again"));
 }
@@ -1013,10 +1008,13 @@ async fn idle_server_costs_no_cpu() {
         "import socketserver, http.server",
         "socketserver.TCPServer.allow_reuse_address = True",
         &format!("with socketserver.TCPServer(('0.0.0.0', {PORT}), http.server.BaseHTTPRequestHandler) as s:"),
+        "    print('serving', flush=True)",
         "    s.serve_forever(poll_interval=0.5)",
     ]
     .join("\n");
     sandbox.submit(server).expect("submit");
+    let (output, _, done) = drive(&mut sandbox, |out| out.contains("serving")).await;
+    assert!(!done && output.contains("serving"), "{output}");
 
     let wall = Duration::from_secs(1);
     let cpu_before = common::thread_cpu_time();
@@ -1055,20 +1053,26 @@ async fn async_idle_listener_and_timers_cost_no_cpu() {
         .boot()
         .unwrap();
     sandbox
-        .submit(
+        .run(
             r#"
 import socket
 s = socket.socket()
 s.bind(("127.0.0.1", 0))
 s.listen(1)
 s.settimeout(0.2)
+"#,
+        )
+        .await
+        .unwrap();
+    sandbox
+        .submit(
+            r#"
 for _ in range(5):
     try:
         s.accept()
         raise AssertionError("unexpected connection")
     except socket.timeout:
         pass
-s.close()
 "#,
         )
         .unwrap();
@@ -1094,6 +1098,7 @@ s.close()
         cpu < Duration::from_millis(200),
         "idle listener used {cpu:?} CPU"
     );
+    sandbox.run("s.close()").await.unwrap();
 }
 
 #[tokio::test]
@@ -1105,11 +1110,16 @@ async fn async_unread_socket_data_does_not_spin() {
         .boot()
         .unwrap();
     sandbox
-        .submit(
+        .run(
             "import socket, time\n\
          s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n\
-         print('port', s.getsockname()[1], flush=True)\n\
-         c, _ = s.accept()\n\
+         print('port', s.getsockname()[1], flush=True)",
+        )
+        .await
+        .unwrap();
+    sandbox
+        .submit(
+            "c, _ = s.accept()\n\
          time.sleep(0.2)\n\
          assert c.recv(5) == b'hello'\n\
          c.close(); s.close()\n",
@@ -1137,7 +1147,9 @@ async fn async_unread_socket_data_does_not_spin() {
     })
     .await
     .unwrap();
-    assert!(steps <= 4, "unread socket caused {steps} VM entries");
+    // Accept/receive, readiness probes and two closes have completion
+    // boundaries, but unread data must not spin during the timer wait.
+    assert!(steps <= 10, "unread socket caused {steps} VM entries");
 }
 
 /// A plain Linux binary as the guest entry point — no driver, no `Exec`:

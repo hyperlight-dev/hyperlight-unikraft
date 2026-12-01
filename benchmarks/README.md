@@ -45,7 +45,8 @@ cargo test --release --test driving_bench -- --ignored --nocapture --test-thread
 async calls with 1/16/64 callers, and four 40-KiB calls. Boot and ten warmups
 per workload are excluded; each row reports sample count, median and p95.
 For before/after comparisons use identical harnesses and rootfs images,
-separate build directories (the kernel is embedded), and alternating runs.
+separately built and preserved executables (the kernel is embedded), and
+alternating runs.
 `async_driving_baseline` also enables profiling to report VM-entry counts.
 
 **RSS:** The CLI reports `RssAnon` from `/proc/self/status` on Linux and the private working set (`GetProcessMemoryInfo`) on Windows — private resident memory only. This is the density-relevant metric: it scales linearly with VM count. Guest memory is backed differently on the two (anonymous mmap on Linux, file mapping on Windows), so values are comparable within an OS, not across.

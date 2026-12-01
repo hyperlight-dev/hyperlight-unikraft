@@ -116,7 +116,7 @@ def burst():
                 "sync-host",
                 "assert hyperlight.call('sync') == 7",
                 5000,
-                Some(1),
+                Some(2),
             ),
             ("timer", "time.sleep(0.005)", 100, Some(2)),
             ("fanout-16", "burst()", 20, None),

@@ -1,6 +1,7 @@
 # Async host calls, version 1
 
-This extends `HostCall` without changing synchronous calls or the driver ioctl.
+Sync and async user host functions share the same submission and completion
+path without changing the driver ioctl or the registration APIs.
 The host owns the futures. The guest holds bounded copies of submissions
 until flushing them, then retains only waiters and request IDs, not Rust
 future state.
@@ -12,7 +13,7 @@ synchronous: an executor timeout cannot interrupt a CPU-bound guest entry.
 
 At boot and on resume the kernel calls `AsyncHostCallVersion() -> u64`.
 Version 1 hosts record the handshake and answer 1. A missing function means
-no async support. A builder registering async functions rejects a kernel that
+no async support. A builder registering user functions rejects a kernel that
 does not negotiate version 1 and the interruption capability described below, before
 handing the sandbox to its caller.
 
@@ -30,23 +31,27 @@ remain 1.
 | 1 | UTF-8 bytes | Immediate error |
 | 2 | nonzero little-endian u64 | Pending request ID (exactly 9 bytes total) |
 
-Synchronous handlers use exactly the existing path. Async handlers enqueue an
-owned, lazy future and return a pending ID; the factory is invoked only when
-the executor polls it, outside the VM entry and any registration lock.
-IDs increase monotonically within a sandbox, including across restore; overflow
-and more than 1024 outstanding operations fail explicitly before invoking the
-handler. The argument and result limits are unchanged.
+Both synchronous and asynchronous handlers enqueue an owned, lazy future and
+return a pending ID. The handler is invoked only when the executor polls it,
+outside the VM entry and any registration lock. Synchronous handlers execute
+on the driving executor: they must remain short and nonblocking. Use an async
+handler with explicit blocking-pool offloading for blocking work. Cancellation
+cannot interrupt a synchronous callback that has already started.
+Standalone submissions use increasing host-assigned IDs below `2^63`.
+Halt-return submissions use guest-assigned IDs with the high bit set; the guest
+counter is snapshotted. Restore drops old host operations and interrupts old
+guest waiters before accepting new work, so counter rollback cannot deliver
+an old timeline's reply. Overflow and more than 1024 outstanding operations fail
+explicitly before invoking the handler. Argument and result limits are unchanged.
 
 ### Batched submissions
 
-At boot and restore, `AsyncHostCallBatchNames() -> Vec<u8>` advertises the
-batching extension: little-endian u32 version 1, followed by records of u32
-UTF-8 name length and name bytes for explicitly registered async handlers.
-The guest refreshes this list on restore. Synchronous and unknown application
-names retain the immediate `HostCall` path; old hosts without the extension
-retain immediate submissions for all calls.
+All user host calls are batchable, including name discovery and unknown names
+(which complete with the usual error). There is no per-name capability list.
+The current kernel requires the version-2 submission envelope and halt-return
+reports; older hosts are not supported.
 
-For advertised names, the guest copies the encoded request into owned queue
+The guest copies the encoded request into owned queue
 storage and parks the caller **before any submission exit**. The queue flushes
 when the scheduler becomes idle, when 64 requests are queued and another
 arrives, or when the next request exceeds the byte budget. Requests too large
@@ -56,32 +61,86 @@ uses at most `hl_hcall_max_payload()` bytes, including framing.
 `AsyncHostCallBatch(Vec<u8>) -> Vec<u8>` carries:
 
 ```
-u32 version = 1
-u32 count (1..64)
+u32 version = 2
+u32 count (0..64)
+u32 cancel_count (0..64; at least one count must be nonzero)
 repeat count times:
     u32 payload_length
     u32 control_length
     u8 payload[payload_length] // Postcard host call, then external bytes
+repeat cancel_count times:
+    u64 request_id // nonzero, unique within the batch
 ```
 
 The host validates the whole batch, the supported functions and their argument
-types, and pending capacity before executing any request. It returns one
+types, cancellation IDs, and pending capacity before executing any request.
+Cancellations run before new submissions, immediately releasing cleanup
+ownership and capacity, including for a replaced network readiness wait.
+It returns one
 12-byte record per request, in submission order: u64 host-assigned request ID
 and i32 immediate result. A nonzero ID uses the ordinary completion protocol;
-zero means an immediate integer network result. Immediate results wake guest
-threads and scheduling continues before reporting idle. Host factories remain
+zero means an immediate integer network result. On standalone flushes, immediate
+results wake guest threads and scheduling continues before reporting idle. Host factories remain
 lazy and are polled outside VM execution.
+
+### Halt-return reports
+
+At normal dispatch idle, the guest returns a `Vec<u8>` report instead of void,
+publishes the response without notifying the host, and halts once. The existing
+Hyperlight `sandbox.call::<Vec<u8>>()` returns those bytes after the halt.
+No `hyperlight-host` change, shared ring, or acknowledgement re-entry is needed.
+`AsyncHostCallBatchYield` is removed; even an idle boundary with no submissions
+returns a report rather than calling `Yield`.
+
+All fields are little-endian:
+
+```
+u32 version = 1
+u64 ns_until_deadline // 0: no timer
+u32 flags            // 0, 1: call started, 2: call done
+i32 status
+u32 result_length
+u32 batch_length
+u32 request_count    // 0..64
+u8 result[result_length]
+u8 batch[batch_length] // version-2 submission envelope, or empty
+u64 request_ids[request_count]
+```
+
+The report including IDs fits in `hl_hcall_max_payload()` bytes. Before halting,
+the guest assigns IDs to its queued waiters. The host validates the report and
+IDs, validates/submits its batch, and binds newly queued operations to those
+IDs without polling them. Cancellation and delivery cleanup retain their
+ownership. Malformed reports or failed submissions poison the sandbox until
+restore. The deadline is anchored before host operations are prepared.
+
+All returned submissions produce completions, including immediately ready
+network results; no guest thread is left runnable behind an idle report.
+Capacity-triggered flushes still use `AsyncHostCallBatch`, preserving immediate
+network replies. If the application result and requests do not fit together,
+the guest flushes requests separately and returns the yield/result report.
+An application result that leaves no room even for the 32-byte report header
+uses `CallDone` before returning an empty-result yield report, preserving the
+existing maximum result size.
+
+Boot has no guest-function return channel, so it retains standalone submission
+and `Yield` calls. Shutdown retains its lifecycle host calls and returns an
+empty byte vector when a dispatch is active. Snapshot checkpoints keep their
+existing transport-only path and do not submit or replay a report.
 
 Typed `net_connect_async`, `net_send_async`, and `net_sendto_async` submissions
 share this queue. This can interleave guest threads where a static-policy
 network operation previously completed without a scheduler switch.
-`net_wait_async` remains immediate: the single readiness worker relies on
-receiving a zero/no-interests result and parking without another thread adding
-interests between those actions.
+`net_wait_async` also batches when `AsyncHostSocketControlVersion` is negotiated.
+The worker checks its mutation generation before parking on a zero/no-interests
+reply, preventing a lost wakeup when other guest threads run during submission.
 
 An unsubmitted wait has no host ID. Cancelling it removes its owned record
-without a host call; submitted waits use the existing cancellation protocol.
-Restore discards any unsubmitted records as well as interrupting pending waits.
+without a host call. Submitted waits append their ID to a bounded cancellation
+queue, flushed with submissions or on its own at idle/capacity. Cancellation
+records need no waiter, completion, or separate per-ID host call. Restore
+discards queued cancellations and submissions from the old host namespace,
+as well as interrupting pending waits.
 The cooperative scheduler still cannot stop a busy-looping thread: no
 time-based flushing or preemption is introduced.
 
@@ -102,22 +161,73 @@ This extension does not make the low-level `hl_hcall_*` transport parkable:
   arguments and deliver into the individual caller's buffer. The ioctl already
   bypasses the vnode lock to allow independently parked callers.
 * Socket send gathering uses a shared buffer; it is copied before parking.
+  Receive waiters own their reply storage and copy into the shared receive
+  buffer only when their calling thread resumes. Cancellation frees that
+  storage through the same waiter cleanup used for other asynchronous calls.
   Connect/send wrappers hold sleeping file rwlocks, not the transport spinlock.
   The host operation and guest completion delivery do not acquire those file
-  locks; the caller resumes and releases them. Immediate network results are
-  serviced before declaring idle, and readiness waits retain their immediate
-  path as described above.
-* Hostfs read, write, readdir and readlink share global transfer buffers.
-  Per-vnode locks do not protect those buffers across different files. Making
-  these calls parkable requires per-operation storage and a separate review of
-  VFS/page-fault and lock lifetimes; filesystem calls remain immediate.
-* Console output and guest logging also serve early boot, crash reporting and
-  reentrant/transport-failure paths. They cannot require a working scheduler or
-  the submission queue. They remain immediate, including the DebugPrint path.
+  locks; the caller resumes and releases them. Immediate network results either
+  resume threads during a standalone flush or become completions in a combined
+  yield. The readiness worker owns probing and publication, as described below.
+* Hostfs read, write, readdir and readlink own per-operation transfer buffers,
+  released on return or thread termination. Vnode locks are sleeping locks;
+  completing a host filesystem operation does not acquire them. File-backed
+  mappings are populated up front rather than read from an interrupt handler.
+  Interrupt-disabled, boot, restore and pump-control paths stay immediate.
+* Normal console reads and writes own their batched arguments and replies.
+  Input has a separate guest I/O lock so a parked read does not block output.
+  Early boot, crash reporting, unlogged kernel diagnostics and reentrant/
+  transport-failure paths remain immediate, including DebugPrint.
+* Terminal detection uses the same parkable platform-query path, including
+  serial metadata/termios queries. The generic console traversal takes no
+  spinlock; callers hold only sleeping file locks. It is queried afresh, not
+  cached across host terminal-setting changes or restore.
+* Runtime host entropy (`/dev/hwrng` on the Hyperlight entropy driver) batches
+  owned replies. Host OS entropy acquisition uses the blocking pool. Seed
+  callbacks stay immediate, including runtime reseeding: the software generator
+  can invoke them while holding its spinlock.
 * Boot memory/command-line/initrd queries, entropy seeding, clock reads, and
   restore configuration must complete before dependent initialization or guest
   threads proceed. Yield/exit/transport control operations are themselves the
   machinery that returns control to the host. None are routed through batching.
+
+### Filesystem operations
+
+`AsyncHostFsVersion() -> u64` negotiates version 1. During normal execution,
+all `fs_*` operations use the same bounded submission queue, pending IDs and
+completion batches as asynchronous application calls. The batch record expects
+`VecBytes`: its completion is a success tag followed by the existing filesystem
+body (a little-endian i32 for integer replies). The guest strips the tag before
+passing the reply to hostfs. Non-parkable contexts retain the
+original typed, immediate calls; mount discovery/configuration remains immediate.
+
+Both paths share typed handlers, mount capabilities, read-only checks, backend
+panic handling and errno conversion. Argument validation completes for the whole
+batch before operations are queued. `FsBackend` methods return object-safe
+`FsFuture<'a, T>` boxed `Send` futures. The driver awaits custom backend futures
+directly outside VM entry; only the local-directory adapter offloads blocking
+OS work to Tokio's blocking pool.
+Independent files can progress concurrently; guest vnode locks retain same-vnode
+serialization. No global filesystem ordering or transactional snapshot is added.
+Large operations still transfer in chunks, with caller-owned buffers surviving
+scheduler switches.
+
+Boot and non-parkable calls still use the immediate dispatcher. Local directory
+mounts execute inline; custom backend futures are polled once and must be ready.
+A pending future is dropped, logged and reported as `EAGAIN`, never waited for
+with a hidden `block_on`. `boot()` remains synchronous.
+
+Dropping a wait drops the backend future. Custom implementations must make
+cancellation release their resources; effects already performed cannot be undone.
+For local directories, dropping aborts a queued blocking job when possible, but
+cannot stop an already running OS operation. Such jobs retain their
+original backend, never resolving a mount index against replacement mounts.
+Snapshot capture leaves source work unchanged. Restore interrupts pending waits
+with `EINTR` without replaying the captured operation; guest libraries can retry
+that error (Python's ordinary file reads do). Embedders must account for running
+operations completing after cancellation or restore, including when changing
+mount permissions. An oversized directory reply reports `EOVERFLOW` if the
+completion tag would exceed the host-call limit.
 
 ## Completion
 
@@ -172,8 +282,9 @@ through cancellation/restore, before destroying their runtime.
 
 Snapshots permit outstanding host calls, including queued or undelivered
 results. Restore interrupts them as described below, discarding pending host
-work in the current timeline. The kernel calls `CancelAsyncHostCall(id)` if it cannot allocate a waiter or
-the waiting thread terminates. Cancellation is idempotent and drops the future
+work in the current timeline. The kernel queues a cancellation ID if it cannot
+allocate a waiter or the waiting thread terminates. Cancellation is idempotent
+and drops the future
 when the host next drives the engine; a result no longer awaited is discarded.
 There is no public per-call cancellation API.
 
@@ -206,7 +317,7 @@ libraries may independently retry interrupted operations. The kernel's readiness
 waiter retries its idempotent wait after interruption, using the restored sockets;
 it never replays a send or connect. Timers and resource restoration remain separate.
 
-Updated kernels and snapshot contract 11 require fresh snapshots. Async handler
+Updated kernels and snapshot contract 13 require fresh snapshots. User handler
 registration rejects kernels without interruption-capability negotiation. This
 change needs no additional rootfs rebuild beyond the existing Python GIL fix.
 
@@ -259,7 +370,7 @@ teardown clear timers together with pending calls. Socket readiness now uses
 Tokio TCP/UDP registrations, created lazily and cached until close, restore or
 socket replacement. A listener wait
 retains at most one accepted connection (or accept error) for the guest's next
-`accept`; both the guest's immediate poll and the async wait see it. Dropping a readiness
+`accept`; both batched readiness probes and the async wait see it. Dropping a readiness
 wait does not lose that connection. Policy checks, nonblocking socket operations
 and Linux errno translation remain in the existing host networking layer.
 
@@ -282,9 +393,10 @@ fallible-completion path, return `Error::Wait` and poison the sandbox.
 **Readiness waits follow ordinary pending-call rules.** Snapshots
 capture them without cancelling the original work; on
 restore the kernel waiter receives `EINTR` and rechecks the recreated sockets.
-No restore hook or serialized request metadata is needed. Application socket
-operations and poll/select remain nonblocking in the driver; their POSIX layer
-still decides which guest threads park.
+No restore hook or serialized request metadata is needed. Socket operations
+never wait for peers inside a host call. Their POSIX layer handles readiness
+waits, while the kernel driver can also park to obtain a batched operation's
+result.
 
 After closing sockets, a final readiness completion may still be outstanding
 when `run` returns. Snapshots can capture it without another `step`.
@@ -292,6 +404,84 @@ The CLI uses the same interruption behavior for
 warm-cache and manual snapshots, preserving network-enabled warm-up.
 
 ## Typed networking calls
+
+`AsyncHostSocketVersion() -> u64` negotiates version 1 for the remaining
+socket operations: `net_socket`, `net_bind`, `net_listen`, `net_accept`,
+`net_recvfrom`, `net_shutdown`, `net_disconnect`, `net_getpeername`,
+`net_getsockname`, `net_getsockopt` and `net_setsockopt`. Normal guest callers
+queue and park through the shared infrastructure, including halt-return
+submission/yield reports. These requests always receive pending IDs; their futures run
+the existing nonblocking socket methods outside VM entry. Results keep the
+existing integer/vector bodies inside a tag-0 completion envelope. Receive
+lengths reserve one byte for that tag.
+
+Creation and accept retain cancellation cleanup until completion delivery has
+run the guest. Cancelling an unconsumed reply, clearing the engine, or dropping
+the sandbox closes its newly allocated descriptor. Killing a guest thread also
+cancels a completed-but-unconsumed socket waiter. Successful delivery relinquishes
+host cleanup ownership to the guest's socket object. Snapshot capture leaves
+source work alone; restore interrupts pending socket operations without replay.
+Already performed sends, receives and socket mutations are not rolled back.
+
+`AsyncHostSocketControlVersion() -> u64` negotiates version 1 for close, probes
+and readiness-wait batching. Close removes guest bookkeeping before parking.
+If its caller is interrupted or terminated before submission, the kernel flushes
+the close first; host cancellation cleanup releases the descriptor even if the
+close future was never polled. Restore cannot resurrect that guest socket.
+
+A single kernel worker snapshots socket IDs, batches zero-timeout `net_poll`
+probes, and publishes results only if no guest mutation invalidated the scan.
+It never retains socket pointers across a wait. Operations invalidate cached
+readiness and wake the worker; mutations interrupt an outstanding readiness
+wait so new interests are scanned. A generation check closes the zero-result/
+park race. Host cancellation releases wait ownership immediately; dropping the
+old aborted future later cannot release its replacement's ownership.
+
+Boot, restore, interrupt-disabled and pump-control paths retain the immediate
+typed operations.
+
+Socket setup itself can now yield. After `submit()` a listener need not exist
+yet: drive until the guest reports that it is listening before connecting a
+host peer or measuring idle behavior.
+
+### Console I/O
+
+The Hyperlight platform installs standard-stream file adapters after TTY setup,
+using the existing file/descriptor APIs. They retain the serial files' metadata
+and termios handlers, but own read/write operations and independent I/O locks.
+The generic console and TTY libraries are unchanged. Kernel console read/write
+and logging callbacks (including legacy console device I/O) remain immediate;
+normal POSIX stream operations and runtime terminal queries opt into batching.
+
+`AsyncHostConsoleVersion() -> u64` negotiates version 1. Normal `HostWrite` and
+`HostWriteErr` calls submit owned chunks small enough for the batch envelope.
+Their replies contain tag 0 and a little-endian i32 byte count. Output futures
+are sequenced in submission order across both streams; bounded capture runs on
+the driver, while echoing to the host's stdio uses Tokio's blocking pool.
+Each guest chunk waits for acknowledgement, providing backpressure. Interrupts
+do not retry an in-flight write; transport errors are propagated rather than
+replaying uncertain output through DebugPrint. Restore discards queued output;
+already running OS writes cannot be undone. As with other interrupted operations,
+guest libraries may independently retry an `EINTR` delivered on restore.
+
+Batched `ReadStdin(i32 length)` accepts 1..4096 bytes; its completion contains
+tag 0, an i32 count and that many bytes. Zero alone means EOF. The ordinary
+immediate `ReadStdin()` signature is unchanged. Waiters own their reply until
+resumption; input buffers are never shared across a scheduling point.
+
+Portable host stdin uses one process-wide, demand-driven reader thread, not a
+Tokio blocking task that could prevent runtime shutdown. One chunk is leased
+until delivery: cancellation returns undelivered bytes before another read.
+An already running OS stdin read cannot be stopped, but its result remains
+owned and cancelling the sandbox does not wait for it. Input errors fail the
+driver explicitly, rather than becoming EOF. This does not add a new public
+stdin backend or change the console's existing EOF/poll semantics.
+
+Output after `submit()` or a timer step may still be pending. A
+`Yield::Blocked { until: None }` means no guest timer, not that all I/O has
+completed; drive to an application marker or `CallDone`, not a fixed step count.
+Boot, emergency diagnostics and the legacy no-`HostWriteErr` test
+configuration keep immediate console paths.
 
 The kernel negotiates async support before starting the workload, including
 driverless entry binaries that can wait on networking before the first idle.
@@ -360,8 +550,8 @@ TCP/UDP echo connections. The `tcp-wait` and `udp-wait` cases delay each peer re
 by 2 ms to exercise readiness rather than only the already-ready fast path.
 Async host handlers overlap during fan-out.
 
-The benchmark asserts one VM entry for immediate/synchronous-host calls, two
-for timer/idle calls, and less than 100 ms of driving-thread CPU for the measured
+The benchmark asserts one VM entry for immediate guest calls, two for
+synchronous-host and timer/idle calls, and less than 100 ms of driving-thread CPU for the measured
 500 ms idle wait. Delayed-peer cases must include readiness wakes, not just
 single-entry calls with already-ready replies. Latencies are reported,
 not asserted: shared-host load and Tokio's millisecond timer granularity make

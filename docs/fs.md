@@ -102,14 +102,19 @@ A mount need not be a host directory.  `Mount::backend(backend, guest_path, read
 
 ```rust
 use std::io;
-use hyperlight_unikraft::{DirEntry, FileStat, FsBackend};
+use hyperlight_unikraft::{DirEntry, FileStat, FsBackend, FsFuture};
 
 struct Quota { /* ... */ }
 
 impl FsBackend for Quota {
-    fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()> {
-        // ...past the quota: the guest's write fails with EDQUOT.
-        Err(io::ErrorKind::QuotaExceeded.into())
+    fn write<'a>(
+        &'a self, path: &'a str, offset: Option<u64>, data: &'a [u8],
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            // Async storage calls can be awaited here.
+            // ...past the quota: the guest's write fails with EDQUOT.
+            Err(io::ErrorKind::QuotaExceeded.into())
+        })
     }
     // stat, read, create_dir, remove, truncate, list and rename too.
 }
@@ -117,13 +122,37 @@ impl FsBackend for Quota {
 
 Every argument is the guest's, and untrusted.  A guest program's paths come through the kernel's VFS, clean: relative to the mount, `/`-separated, the empty path its root, at most 1023 bytes.  But native code in the guest can make the host calls itself, with any string (absolute, `..`, empty components, tens of KiB), and a write's offset can be any `u64`, so confining paths to the backend's own files and bounding offsets is the backend's job.
 
-An error reaches the guest as the errno of its `io::ErrorKind` (`QuotaExceeded` is `EDQUOT`, `FileTooLarge` `EFBIG`, `PermissionDenied` `EACCES`), or as a raw OS error of the host's OS (one of 0 or less is `EIO`).  A panic in a backend method is caught and is `EIO` too.  The protocol is the one hostfs speaks to a directory, so its limits apply:
+Methods return `FsFuture<'a, T>` (a boxed `Send` future returning `io::Result<T>`),
+so `Arc<dyn FsBackend>` remains supported without an async-trait dependency.
+Futures may borrow the backend, paths and transfer buffers for the operation's
+lifetime. Custom futures are awaited directly by the sandbox's async driver,
+outside VM entry; they must not perform blocking I/O or hold synchronous mutex
+guards across an await. Only the local-directory adapter uses Tokio's blocking
+pool. To migrate a synchronous implementation, change its return type and wrap
+nonblocking work in `Box::pin(async move { ... })`; use an appropriate blocking
+adapter for genuinely blocking work.
+
+Boot, restore control and non-parkable kernel paths still require immediate
+results. Local directory mounts have an inline path for these calls. Custom
+backend futures are polled once; if pending, they are dropped, a host warning is
+logged and the guest receives `EAGAIN`. Such paths must use immediately ready
+operations (for example cached metadata), not async storage access. `boot()`
+remains synchronous; the host never hides a `block_on` or creates an executor.
+
+An error reaches the guest as the errno of its `io::ErrorKind` (`QuotaExceeded` is `EDQUOT`, `FileTooLarge` `EFBIG`, `PermissionDenied` `EACCES`), or as a raw OS error of the host's OS (one of 0 or less is `EIO`). A panic constructing or polling a backend future is caught and is `EIO` too. The protocol is the one hostfs speaks to a directory, so its limits apply:
 
 - No handles: each read or write names its path and offset, at most 64 KiB at a time.
 - A directory is read by listing it once per entry and taking the next entry by its position, so `list` must return the same order while the directory is unchanged, and reading a large directory costs as many listings as it has entries.  A name that is empty, `.`, `..`, over 255 bytes, or has a `/` or NUL is left out.
 - `stat` gives the size, the type and permission bits, and the times (`FileStat::times`, else the epoch): a file or a directory (`FileStat::file`, `FileStat::dir`), the only nodes the kernel makes on a hostfs mount.  So there are no symbolic links on a backend mount for now, whatever `symlink` does.
 
-On a read-only mount the backend is asked only to read.  A backend runs while the guest is stopped in a host call, and the snapshot rules above hold for its mounts as for any.  A backend mount's `host_path` is empty.
+On a read-only mount the backend is asked only to read. Only the calling guest
+thread parks; other threads can issue concurrent operations. Cancelling a wait
+drops its future, so custom backends should release owned resources on drop.
+Already performed effects cannot be undone, and local-directory OS work already
+running may finish after cancellation. Restoring interrupts pending waits without
+replaying their futures; guest libraries may retry `EINTR` themselves. The
+snapshot rules below hold for backend mounts as for any. A backend mount's
+`host_path` is empty.
 
 ### Snapshots
 
