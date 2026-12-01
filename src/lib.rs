@@ -45,6 +45,7 @@ pub use hyperlight_host::{HostFunctions, sandbox::snapshot::Snapshot};
 
 use tracing::{debug, info};
 
+mod async_batch;
 mod async_calls;
 mod cgroup;
 #[cfg(feature = "cpio")]
@@ -1814,6 +1815,29 @@ impl GuestConfig {
             move || -> hyperlight_host::Result<u64> {
                 inbox.lock().unwrap().negotiated = true;
                 Ok(async_calls::VERSION)
+            },
+        )?;
+        let table = self.host_functions.clone();
+        target.register_host_function(
+            "AsyncHostCallBatchNames",
+            move || -> hyperlight_host::Result<Vec<u8>> {
+                async_batch::names(&table)
+                    .map_err(|error| HyperlightError::Error(error.to_string()))
+            },
+        )?;
+        let table = self.host_functions.clone();
+        let inbox = self.async_inbox.clone();
+        let net = self
+            .net
+            .clone()
+            .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "AsyncHostCallBatch",
+            move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("AsyncHostCallBatch");
+                async_batch::submit(&bytes, &table, &net, &inbox, &prof)
+                    .map_err(|error| HyperlightError::Error(error.to_string()))
             },
         )?;
         let inbox = self.async_inbox.clone();

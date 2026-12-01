@@ -21,6 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Async host-call submissions are batched at cooperative scheduler idle or
+  queue capacity, with bounded owned arguments and existing completion batches.
+  Synchronous application calls and kernel control/filesystem/logging paths
+  remain immediate. Network connect/send submissions may now schedule other
+  guest threads; immediate results resume within the same VM entry.
 - Hyperlight host and common dependencies now track upstream `main` through Git.
   The kernel and runtime drivers use Postcard calls, replies and logs with the
   16-byte transport header. Rebuild runtime images with the updated drivers;
@@ -32,7 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cancelling an unfinished drive poisons the sandbox rather than acting as a
   bounded probe. The CLI, examples and embedding callers use the same async API.
 - Live block-list DNS checks run outside VM entries through typed async
-  connect/send/sendto replies. Static policy decisions remain immediate; UDP
+  connect/send/sendto replies. Static policy decisions complete during submission; UDP
   connect sends nothing and each datagram send checks its destination. The
   250 ms fail-closed deadline and process-wide resolver limit remain in force.
   Boot, submission and restore queue lazy checks for the next driving step.

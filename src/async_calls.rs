@@ -55,6 +55,19 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
+    pub(crate) fn check_capacity(&self, count: usize) -> Result<(), String> {
+        if !self.negotiated {
+            return Err("the kernel does not support async host calls version 1".into());
+        }
+        if count > MAX_PENDING - self.outstanding.len() {
+            return Err("too many outstanding async host calls".into());
+        }
+        self.next_id
+            .checked_add(count as u64)
+            .ok_or("async request IDs exhausted")?;
+        Ok(())
+    }
+
     pub fn submit(&mut self, name: String, args: String, handler: Handler) -> Result<u64, String> {
         self.submit_reply(async move { encode_host_reply(&name, handler(args).await) })
     }
@@ -70,12 +83,7 @@ impl Inbox {
         &mut self,
         reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
     ) -> Result<u64, String> {
-        if !self.negotiated {
-            return Err("the kernel does not support async host calls version 1".into());
-        }
-        if self.outstanding.len() == MAX_PENDING {
-            return Err("too many outstanding async host calls".into());
-        }
+        self.check_capacity(1)?;
         let id = self
             .next_id
             .checked_add(1)

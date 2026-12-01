@@ -1,8 +1,9 @@
 # Async host calls, version 1
 
 This extends `HostCall` without changing synchronous calls or the driver ioctl.
-The host owns the futures; only guest threads and request IDs live in the
-waiters, not copies of request arguments or Rust future state.
+The host owns the futures. The guest holds bounded copies of submissions
+until flushing them, then retains only waiters and request IDs, not Rust
+future state.
 The public async driving APIs require Tokio time and I/O drivers (`enable_all()`
 on a manually built runtime). VM entries are still
 synchronous: an executor timeout cannot interrupt a CPU-bound guest entry.
@@ -36,11 +37,87 @@ IDs increase monotonically within a sandbox, including across restore; overflow
 and more than 1024 outstanding operations fail explicitly before invoking the
 handler. The argument and result limits are unchanged.
 
+### Batched submissions
+
+At boot and restore, `AsyncHostCallBatchNames() -> Vec<u8>` advertises the
+batching extension: little-endian u32 version 1, followed by records of u32
+UTF-8 name length and name bytes for explicitly registered async handlers.
+The guest refreshes this list on restore. Synchronous and unknown application
+names retain the immediate `HostCall` path; old hosts without the extension
+retain immediate submissions for all calls.
+
+For advertised names, the guest copies the encoded request into owned queue
+storage and parks the caller **before any submission exit**. The queue flushes
+when the scheduler becomes idle, when 64 requests are queued and another
+arrives, or when the next request exceeds the byte budget. Requests too large
+for the batch envelope use the original immediate submission path. The queue
+uses at most `hl_hcall_max_payload()` bytes, including framing.
+
+`AsyncHostCallBatch(Vec<u8>) -> Vec<u8>` carries:
+
+```
+u32 version = 1
+u32 count (1..64)
+repeat count times:
+    u32 payload_length
+    u32 control_length
+    u8 payload[payload_length] // Postcard host call, then external bytes
+```
+
+The host validates the whole batch, the supported functions and their argument
+types, and pending capacity before executing any request. It returns one
+12-byte record per request, in submission order: u64 host-assigned request ID
+and i32 immediate result. A nonzero ID uses the ordinary completion protocol;
+zero means an immediate integer network result. Immediate results wake guest
+threads and scheduling continues before reporting idle. Host factories remain
+lazy and are polled outside VM execution.
+
+Typed `net_connect_async`, `net_send_async`, and `net_sendto_async` submissions
+share this queue. This can interleave guest threads where a static-policy
+network operation previously completed without a scheduler switch.
+`net_wait_async` remains immediate: the single readiness worker relies on
+receiving a zero/no-interests result and parking without another thread adding
+interests between those actions.
+
+An unsubmitted wait has no host ID. Cancelling it removes its owned record
+without a host call; submitted waits use the existing cancellation protocol.
+Restore discards any unsubmitted records as well as interrupting pending waits.
+The cooperative scheduler still cannot stop a busy-looping thread: no
+time-based flushing or preemption is introduced.
+
 The kernel releases all transport buffers/locks before parking the calling
 thread. Each waiter owns its output destination and length; shared host-call
 buffers must not be retained across a scheduler switch. The hlcall device opts
 out of the vnode ioctl lock, since holding it across the wait would serialize
 unrelated guest threads. Other devices keep their existing locking.
+
+### Parking audit and scope
+
+This extension does not make the low-level `hl_hcall_*` transport parkable:
+
+* Its request/reply pair is shared and protected with an IRQ-saving spinlock.
+  Batch submissions copy arguments before parking and acquire that lock only
+  while flushing, never across a scheduler switch.
+* `HostCall` uses shared argument/reply buffers. Batched calls own their encoded
+  arguments and deliver into the individual caller's buffer. The ioctl already
+  bypasses the vnode lock to allow independently parked callers.
+* Socket send gathering uses a shared buffer; it is copied before parking.
+  Connect/send wrappers hold sleeping file rwlocks, not the transport spinlock.
+  The host operation and guest completion delivery do not acquire those file
+  locks; the caller resumes and releases them. Immediate network results are
+  serviced before declaring idle, and readiness waits retain their immediate
+  path as described above.
+* Hostfs read, write, readdir and readlink share global transfer buffers.
+  Per-vnode locks do not protect those buffers across different files. Making
+  these calls parkable requires per-operation storage and a separate review of
+  VFS/page-fault and lock lifetimes; filesystem calls remain immediate.
+* Console output and guest logging also serve early boot, crash reporting and
+  reentrant/transport-failure paths. They cannot require a working scheduler or
+  the submission queue. They remain immediate, including the DebugPrint path.
+* Boot memory/command-line/initrd queries, entropy seeding, clock reads, and
+  restore configuration must complete before dependent initialization or guest
+  threads proceed. Yield/exit/transport control operations are themselves the
+  machinery that returns control to the host. None are routed through batching.
 
 ## Completion
 

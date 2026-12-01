@@ -41,6 +41,7 @@ cpio = ["dep:tar"]
 fuzzing = []
 
 [dependencies]
+anyhow = "1"
 hyperlight-common = { git = "https://github.com/hyperlight-dev/hyperlight.git", rev = "4c839511630d5f6a30452d55f7e3d332a7dca7de" }
 serde_json = "1"
 thiserror = "2"
@@ -106,6 +107,5 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win
 tempfile = "3"
 # To read the guest kernel's messages, Hyperlight's guest log, in tests.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
-# The Postcard codec tests' external-value source.
-anyhow = "1"
+# The Postcard codec tests' external byte chunks.
 bytes = "1"

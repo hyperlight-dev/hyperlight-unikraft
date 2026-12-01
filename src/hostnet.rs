@@ -1755,6 +1755,94 @@ fn int_reply(value: i32) -> Vec<u8> {
     reply
 }
 
+pub(crate) enum AsyncRequest {
+    Wait,
+    Connect(i32, i32, String, i32),
+    SendTo(i32, Vec<u8>, i32, String, i32),
+    Send(i32, Vec<u8>),
+}
+
+impl AsyncRequest {
+    pub(crate) fn profile_label(&self) -> &'static str {
+        match self {
+            Self::Wait => "batch net_wait_async",
+            Self::Connect(..) => "batch net_connect_async",
+            Self::SendTo(..) => "batch net_sendto_async",
+            Self::Send(..) => "batch net_send_async",
+        }
+    }
+
+    pub(crate) fn decode(
+        name: &str,
+        params: Vec<hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue>,
+    ) -> anyhow::Result<Self> {
+        use hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue as P;
+        let mut params = params.into_iter();
+        let request = match name {
+            "net_wait_async" => Self::Wait,
+            "net_connect_async" => {
+                match (params.next(), params.next(), params.next(), params.next()) {
+                    (
+                        Some(P::Int(fd)),
+                        Some(P::Int(family)),
+                        Some(P::String(addr)),
+                        Some(P::Int(port)),
+                    ) => Self::Connect(fd, family, addr, port),
+                    _ => anyhow::bail!("invalid batched connect arguments"),
+                }
+            }
+            "net_sendto_async" => match (
+                params.next(),
+                params.next(),
+                params.next(),
+                params.next(),
+                params.next(),
+            ) {
+                (
+                    Some(P::Int(fd)),
+                    Some(P::VecBytes(data)),
+                    Some(P::Int(family)),
+                    Some(P::String(addr)),
+                    Some(P::Int(port)),
+                ) => Self::SendTo(fd, data, family, addr, port),
+                _ => anyhow::bail!("invalid batched sendto arguments"),
+            },
+            "net_send_async" => match (params.next(), params.next()) {
+                (Some(P::Int(fd)), Some(P::VecBytes(data))) => Self::Send(fd, data),
+                _ => anyhow::bail!("invalid batched send arguments"),
+            },
+            _ => anyhow::bail!("unsupported batched host function"),
+        };
+        anyhow::ensure!(params.next().is_none(), "extra batched arguments");
+        Ok(request)
+    }
+}
+
+impl Net {
+    pub(crate) fn async_reply(
+        self: &Arc<Self>,
+        request: AsyncRequest,
+        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+    ) -> Vec<u8> {
+        match request {
+            AsyncRequest::Wait => self.wait_reply(inbox),
+            AsyncRequest::Connect(fd, family, addr, port) => {
+                match parse_addr(family, &addr, port) {
+                    Some(addr) => self.connect_reply(fd, addr, inbox),
+                    None => int_reply(-errno::EINVAL),
+                }
+            }
+            AsyncRequest::SendTo(fd, data, family, addr, port) => {
+                match parse_addr(family, &addr, port) {
+                    Some(addr) => self.sendto_reply(fd, data, addr, inbox),
+                    None => int_reply(-errno::EINVAL),
+                }
+            }
+            AsyncRequest::Send(fd, data) => self.send_reply(fd, data, inbox),
+        }
+    }
+}
+
 /// Register all `net_*` host functions.
 ///
 /// `net` carries the policy (which outbound destinations are allowed,
@@ -1776,7 +1864,7 @@ pub(crate) fn register(
         "net_wait_async",
         move || -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_wait_async");
-            Ok(n.wait_reply(&pending))
+            Ok(n.async_reply(AsyncRequest::Wait, &pending))
         },
     )?;
 
@@ -1787,10 +1875,7 @@ pub(crate) fn register(
         "net_connect_async",
         move |fd: i32, family: i32, addr: String, port: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_connect_async");
-            let Some(addr) = parse_addr(family, &addr, port) else {
-                return Ok(int_reply(-errno::EINVAL));
-            };
-            Ok(n.connect_reply(fd, addr, &pending))
+            Ok(n.async_reply(AsyncRequest::Connect(fd, family, addr, port), &pending))
         },
     )?;
     let n = net.clone();
@@ -1805,10 +1890,7 @@ pub(crate) fn register(
               port: i32|
               -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_sendto_async");
-            let Some(addr) = parse_addr(family, &addr, port) else {
-                return Ok(int_reply(-errno::EINVAL));
-            };
-            Ok(n.sendto_reply(fd, data, addr, &pending))
+            Ok(n.async_reply(AsyncRequest::SendTo(fd, data, family, addr, port), &pending))
         },
     )?;
 
@@ -1819,7 +1901,7 @@ pub(crate) fn register(
         "net_send_async",
         move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_send_async");
-            Ok(n.send_reply(fd, data, &pending))
+            Ok(n.async_reply(AsyncRequest::Send(fd, data), &pending))
         },
     )?;
 

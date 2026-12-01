@@ -176,8 +176,8 @@ assert not errors, errors
         .unwrap();
     let report = sandbox.profile().report();
     for label in [
-        "host net_connect_async ",
-        "host net_sendto_async ",
+        "batch net_connect_async ",
+        "batch net_sendto_async ",
         "host net_wait_async ",
         "entry step_async ",
     ] {
@@ -575,8 +575,107 @@ os.close(fd)
             .parse::<usize>()
             .unwrap();
         assert_eq!(batches, 3, "{report}");
+        let submissions = report
+            .lines()
+            .find_map(|line| line.strip_prefix("host AsyncHostCallBatch "))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(submissions, "3", "{report}");
         sandbox.snapshot().unwrap();
     }
+}
+
+#[tokio::test]
+async fn submission_byte_limit_preserves_owned_arguments_and_large_call_fallback() {
+    let mut sandbox = python()
+        .profile(true)
+        .async_host_function("echo", |args| async move { Ok(args) })
+        .boot()
+        .unwrap();
+    let code = format!(
+        r#"{RAW_HOST_CALL}
+errors = []
+def worker(i, length):
+    try:
+        data = bytes([65 + i]) * length
+        assert raw_call("echo", data, capacity=69616) == data
+    except BaseException as e:
+        errors.append(str(e))
+threads = [threading.Thread(target=worker, args=(i, 40000)) for i in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+worker(5, 69580)
+assert not errors, errors
+os.close(fd)
+"#
+    );
+    sandbox.run(code).await.unwrap();
+    let report = sandbox.profile().report();
+    for (label, expected) in [("host AsyncHostCallBatch ", "4"), ("host HostCall ", "1")] {
+        let count = report
+            .lines()
+            .find_map(|line| line.strip_prefix(label))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(count, expected, "{report}");
+    }
+}
+
+#[tokio::test]
+async fn restore_refreshes_batched_names_when_a_handler_becomes_synchronous() {
+    let mut sandbox = python()
+        .async_host_function("value", |_| async { Ok("1".into()) })
+        .boot()
+        .unwrap();
+    sandbox
+        .run("import hyperlight; assert hyperlight.call('value') == 1")
+        .await
+        .unwrap();
+    let snapshot = sandbox.snapshot().unwrap();
+    let mut restored = SandboxBuilder::from_snapshot(snapshot)
+        .host_function("value", |_| Ok("2".into()))
+        .echo_output(false)
+        .profile(true)
+        .boot()
+        .unwrap();
+    restored.profile().reset();
+    restored
+        .run("assert hyperlight.call('value') == 2")
+        .await
+        .unwrap();
+    let report = restored.profile().report();
+    assert!(report.contains("host HostCall "), "{report}");
+    assert!(!report.contains("host AsyncHostCallBatch "), "{report}");
+    assert!(!report.contains("entry step"), "{report}");
+}
+
+#[tokio::test]
+async fn process_exit_removes_unsubmitted_calls_without_host_cancellation() {
+    let mut sandbox = python()
+        .profile(true)
+        .async_host_function("wait", |_| async {
+            panic!("an unsubmitted call must not be polled")
+        })
+        .boot()
+        .unwrap();
+    sandbox.profile().reset();
+    let code = format!(
+        r#"{RAW_HOST_CALL}
+threading.Thread(target=lambda: raw_call("wait")).start()
+os._exit(3)
+"#
+    );
+    assert!(matches!(
+        sandbox.run(code).await,
+        Err(Error::GuestExited { status: 3 })
+    ));
+    let report = sandbox.profile().report();
+    assert!(!report.contains("host AsyncHostCallBatch "), "{report}");
+    assert!(!report.contains("host CancelAsyncHostCall "), "{report}");
 }
 
 #[tokio::test]
@@ -690,6 +789,15 @@ os.close(fd)
         .next()
         .unwrap();
     assert_eq!(entries, "1", "{profile}");
+    assert!(!profile.contains("host HostCall "), "{profile}");
+    let submissions = profile
+        .lines()
+        .find_map(|line| line.strip_prefix("host AsyncHostCallBatch "))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(submissions, "1", "{profile}");
 }
 
 #[tokio::test]

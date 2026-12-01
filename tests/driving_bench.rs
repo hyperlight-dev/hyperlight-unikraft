@@ -206,3 +206,64 @@ def burst():
         sandbox.run("s.close(); os.close(fd)").await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "submission batching comparison; requires a hypervisor and Python rootfs"]
+async fn async_submission_baseline() {
+    let mut sandbox = SandboxBuilder::from_initrd(common::require_rootfs("python"))
+        .scratch_mb(256)
+        .echo_output(false)
+        .profile(false)
+        .host_function("sync", |_| Ok("7".into()))
+        .async_host_function("ready", |args| async move { Ok(args) })
+        .boot()
+        .unwrap();
+    sandbox
+        .run(format!(
+            r#"{}
+import hyperlight
+def burst(n, size):
+    errors = []
+    def work(i):
+        try:
+            data = bytes([65 + i % 26]) * size
+            assert raw_call("ready", data, capacity=69616) == data
+        except BaseException as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(n)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert not errors, errors
+"#,
+            common::RAW_HOST_CALL
+        ))
+        .await
+        .unwrap();
+    for (label, code, samples) in [
+        ("sync-1", "assert hyperlight.call('sync') == 7", 2000),
+        (
+            "async-ready-1",
+            "assert raw_call('ready', b'7') == b'7'",
+            2000,
+        ),
+        ("async-ready-16", "burst(16, 1)", 500),
+        ("async-ready-64", "burst(64, 1)", 200),
+        ("async-40k-4", "burst(4, 40000)", 500),
+    ] {
+        for _ in 0..10 {
+            sandbox.run(code).await.unwrap();
+        }
+        let mut times = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let start = Instant::now();
+            sandbox.run(code).await.unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "BENCH batch workload={label} samples={samples} median_us={:.2} p95_us={:.2}",
+            times[samples / 2],
+            times[(samples * 95).div_ceil(100) - 1]
+        );
+    }
+}
