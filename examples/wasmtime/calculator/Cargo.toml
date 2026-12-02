@@ -9,6 +9,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = { version = "0.63", default-features = false, features = ["macros", "realloc", "async"] }
-wasip3 = "0.9"
+wasip3 = "0.10"
 
 [workspace]
