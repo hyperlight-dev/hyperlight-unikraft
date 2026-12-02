@@ -41,13 +41,13 @@ const HUGE: &str = r#"{"mb":320}"#;
 /// The sandbox that takes a resized snapshot continues on its size: its
 /// guest function calls get that scratch, and its later plain snapshots
 /// record it.
-#[test]
-fn the_sandbox_continues_on_its_resized_snapshots_scratch() {
+#[tokio::test]
+async fn the_sandbox_continues_on_its_resized_snapshots_scratch() {
     let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
         .scratch_mb(256)
         .boot()
         .unwrap();
-    sandbox.run(SCRIPT).unwrap();
+    sandbox.run(SCRIPT).await.unwrap();
 
     let small = sandbox.snapshot_with_scratch_mb(8).unwrap();
     assert_eq!(snapshot_scratch_mb(&small), Some(8));
@@ -55,12 +55,14 @@ fn the_sandbox_continues_on_its_resized_snapshots_scratch() {
     assert_eq!(snapshot_scratch_mb(&plain), Some(8));
     let e = sandbox
         .call("big", BIG)
+        .await
         .expect_err("32 MiB must not fit 8 MiB");
     assert!(outgrew(&e), "{e}");
     // A plain snapshot of it is an 8 MiB snapshot, in a new sandbox too.
     let mut fresh = SandboxBuilder::from_snapshot(plain).boot().unwrap();
     let e = fresh
         .call("big", BIG)
+        .await
         .expect_err("32 MiB must not fit a fresh 8 MiB sandbox");
     assert!(outgrew(&e), "{e}");
 
@@ -68,18 +70,18 @@ fn the_sandbox_continues_on_its_resized_snapshots_scratch() {
     sandbox.restore(small).unwrap();
     let grown = sandbox.snapshot_with_scratch_mb(512).unwrap();
     assert_eq!(snapshot_scratch_mb(&grown), Some(512));
-    let out = sandbox.call("big", HUGE).unwrap();
+    let out = sandbox.call("big", HUGE).await.unwrap();
     assert!(out.contains("335544320"), "{out}");
     assert_eq!(snapshot_scratch_mb(&sandbox.snapshot().unwrap()), Some(512));
 }
 
-#[test]
-fn a_resized_snapshot_restores_with_another_scratch_size() {
+#[tokio::test]
+async fn a_resized_snapshot_restores_with_another_scratch_size() {
     let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
         .scratch_mb(256)
         .boot()
         .unwrap();
-    sandbox.run(SCRIPT).unwrap();
+    sandbox.run(SCRIPT).await.unwrap();
     let full = sandbox.snapshot().unwrap();
     assert_eq!(snapshot_scratch_mb(&full), Some(256));
     let same = sandbox.snapshot_with_scratch_mb(256).unwrap();
@@ -108,12 +110,13 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
         matches!(e, Error::Hyperlight(MemoryRequestTooBig(..))),
         "{e}"
     );
-    let out = sandbox.call("handler", REQUEST).unwrap();
+    assert_eq!(snapshot_scratch_mb(&sandbox.snapshot().unwrap()), Some(512));
+    let out = sandbox.call("handler", REQUEST).await.unwrap();
     assert!(out.contains("redirected"), "{out}");
 
     for _ in 0..3 {
         sandbox.restore(small.clone()).unwrap();
-        let out = sandbox.call("handler", REQUEST).unwrap();
+        let out = sandbox.call("handler", REQUEST).await.unwrap();
         assert!(out.contains("redirected"), "{out}");
     }
 
@@ -122,6 +125,7 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
     sandbox.restore(small.clone()).unwrap();
     let e = sandbox
         .call("big", BIG)
+        .await
         .expect_err("32 MiB must not fit 8 MiB");
     assert!(outgrew(&e), "{e}");
 
@@ -130,7 +134,7 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
     let regrown = sandbox.snapshot_with_scratch_mb(64).unwrap();
     assert_eq!(snapshot_scratch_mb(&regrown), Some(64));
     sandbox.restore(regrown).unwrap();
-    let out = sandbox.call("big", BIG).unwrap();
+    let out = sandbox.call("big", BIG).await.unwrap();
     assert!(out.contains("33554432"), "{out}");
 
     // 320 MiB does not fit the 256 MiB the sandbox booted with, but fits
@@ -138,10 +142,11 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
     sandbox.restore(full.clone()).unwrap();
     let e = sandbox
         .call("big", HUGE)
+        .await
         .expect_err("320 MiB must not fit 256 MiB");
     assert!(outgrew(&e), "{e}");
     sandbox.restore(grown).unwrap();
-    let out = sandbox.call("big", HUGE).unwrap();
+    let out = sandbox.call("big", HUGE).await.unwrap();
     assert!(out.contains("335544320"), "{out}");
 
     // The smallest whole MiB the host accepts is less than a MiB above its
@@ -159,6 +164,7 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
         .expect("a size the host accepts");
     let e = sandbox
         .call("handler", REQUEST)
+        .await
         .expect_err("a guest function call on the tiny scratch must fail");
     assert!(matches!(e, Error::Hyperlight(GuestAborted(..))), "{e}");
     let e = sandbox
@@ -174,8 +180,9 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
     // forgotten the driver, and hyperlight has poisoned the sandbox.
     let e = sandbox
         .call("handler", REQUEST)
+        .await
         .expect_err("a guest function call after a failed restore must fail");
-    assert!(matches!(e, Error::NoDriver), "{e}");
+    assert!(matches!(e, Error::Hyperlight(PoisonedSandbox)), "{e}");
     let e = sandbox
         .snapshot()
         .err()
@@ -187,7 +194,7 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
         .expect("the tiny boot must fail");
     assert!(matches!(e, Error::Hyperlight(GuestAborted(..))), "{e}");
     sandbox.restore(full).unwrap();
-    let out = sandbox.call("handler", REQUEST).unwrap();
+    let out = sandbox.call("handler", REQUEST).await.unwrap();
     assert!(out.contains("redirected"), "{out}");
 
     // A saved resized snapshot keeps its size and its record, restored in
@@ -195,10 +202,11 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
     let dir = temp_dir("resize");
     save_snapshot(&small, dir.path().join("small")).unwrap();
     sandbox.restore_from(dir.path().join("small")).unwrap();
-    let out = sandbox.call("handler", REQUEST).unwrap();
+    let out = sandbox.call("handler", REQUEST).await.unwrap();
     assert!(out.contains("redirected"), "{out}");
     let e = sandbox
         .call("big", BIG)
+        .await
         .expect_err("32 MiB must not fit 8 MiB");
     assert!(outgrew(&e), "{e}");
 
@@ -206,12 +214,13 @@ fn a_resized_snapshot_restores_with_another_scratch_size() {
         .unwrap()
         .boot()
         .unwrap();
-    let out = fresh.call("handler", REQUEST).unwrap();
+    let out = fresh.call("handler", REQUEST).await.unwrap();
     assert!(out.contains("redirected"), "{out}");
     // A plain snapshot of the restored sandbox records the size it took.
     assert_eq!(snapshot_scratch_mb(&fresh.snapshot().unwrap()), Some(8));
     let e = fresh
         .call("big", BIG)
+        .await
         .expect_err("32 MiB must not fit a fresh 8 MiB sandbox");
     assert!(outgrew(&e), "{e}");
 }

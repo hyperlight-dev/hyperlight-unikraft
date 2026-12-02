@@ -1,6 +1,6 @@
 # Kernel
 
-The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft`'s `plat-hyperlight-v2` branch, whose `plat/hyperlight` carries the cooperative step model (`step.c`, `/dev/hlcall`) that lets the host drive long-running guests and snapshot them mid-run. There is one binary per architecture:
+The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft`'s `plat-hyperlight-v2` branch. Its `plat/hyperlight` carries the cooperative step model (`step.c`, `/dev/hlcall`) and async host-call protocol that let the host drive long-running guests and snapshot them mid-run. There is one binary per architecture:
 
 | Binary | Hosts |
 |--------|-------|
@@ -8,6 +8,11 @@ The embedded kernel is a Unikraft app-elfloader built against `unikraft/unikraft
 | `elfloader_hyperlight-arm64` | macOS on Apple silicon (HVF), Linux arm64 (KVM) |
 
 Users don't need to build these — `hluk` embeds the one for its host via `include_bytes!`. Only the rootfs (built with `just build-rootfs`) needs to be produced by users.
+
+Fatal signals interrupt pending async host calls and cancel their host requests,
+so process termination does not wait for an embedder future to complete.
+Concurrent `waitpid` callers have separate wake semaphores so a waiter for one
+child cannot consume another waiter's notification.
 
 ## Configuration
 

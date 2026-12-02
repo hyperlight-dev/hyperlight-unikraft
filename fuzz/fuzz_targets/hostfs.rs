@@ -27,7 +27,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
 use hyperlight_unikraft::fuzzing::{FS_CHUNK, HostCalls};
-use hyperlight_unikraft::{DirEntry, FileStat, FsBackend, Mount, S_IFDIR, S_IFMT, S_IFREG};
+use hyperlight_unikraft::{
+    DirEntry, FileStat, FsBackend, FsFuture, Mount, S_IFDIR, S_IFMT, S_IFREG,
+};
 use hyperlight_unikraft_fuzz::{
     RawCall, bytes, call, check_error_reply, check_status, int, open_fds, reply_status,
 };
@@ -241,62 +243,73 @@ impl Scripted {
 }
 
 impl FsBackend for Scripted {
-    fn stat(&self, _: &str) -> io::Result<FileStat> {
-        let (size, mode, [a, m, c]) = self.script.stat.get()?;
-        // The mode's low bit picks a file or a directory.
-        let stat = if mode & 1 == 0 {
-            FileStat::file(size, mode)
-        } else {
-            FileStat::dir(mode)
-        };
-        Ok(stat.times(a.get(), m.get(), c.get()))
+    fn stat<'a>(&'a self, _: &'a str) -> FsFuture<'a, FileStat> {
+        Box::pin(async move {
+            let (size, mode, [a, m, c]) = self.script.stat.get()?;
+            // The mode's low bit picks a file or a directory.
+            let stat = if mode & 1 == 0 {
+                FileStat::file(size, mode)
+            } else {
+                FileStat::dir(mode)
+            };
+            Ok(stat.times(a.get(), m.get(), c.get()))
+        })
     }
-    fn read(&self, _: &str, _: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.script.read.get()?;
-        let fill = n.min(buf.len());
-        buf[..fill].fill(0x5a);
-        Ok(n)
+    fn read<'a>(&'a self, _: &'a str, _: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let n = self.script.read.get()?;
+            let fill = n.min(buf.len());
+            buf[..fill].fill(0x5a);
+            Ok(n)
+        })
     }
-    fn write(&self, _: &str, _: Option<u64>, _: &[u8]) -> io::Result<()> {
-        self.write_op()
+    fn write<'a>(&'a self, _: &'a str, _: Option<u64>, _: &'a [u8]) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn create_dir(&self, _: &str) -> io::Result<()> {
-        self.write_op()
+    fn create_dir<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn remove(&self, _: &str) -> io::Result<()> {
-        self.write_op()
+    fn remove<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn truncate(&self, _: &str, _: u64) -> io::Result<()> {
-        self.write_op()
+    fn truncate<'a>(&'a self, _: &'a str, _: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn list(&self, _: &str) -> io::Result<Vec<DirEntry>> {
-        let (entries, times) = self.script.list.get()?;
-        // Enough for any listing to outgrow a reply.
-        let times = usize::from(times).min(1 << 14);
-        Ok(entries
-            .iter()
-            .cycle()
-            .take(entries.len() * times)
-            .map(|(name, is_dir)| DirEntry::new(name.clone(), *is_dir))
-            .collect())
+    fn list<'a>(&'a self, _: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move {
+            let (entries, times) = self.script.list.get()?;
+            // Enough for any listing to outgrow a reply.
+            let times = usize::from(times).min(1 << 14);
+            Ok(entries
+                .iter()
+                .cycle()
+                .take(entries.len() * times)
+                .map(|(name, is_dir)| DirEntry::new(name.clone(), *is_dir))
+                .collect())
+        })
     }
-    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
-        self.write_op()
+    fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn symlink(&self, _: &str, _: &str) -> io::Result<()> {
-        self.write_op()
+    fn symlink<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn read_link(&self, _: &str) -> io::Result<String> {
-        self.script.read_link.get()
+    fn read_link<'a>(&'a self, _: &'a str) -> FsFuture<'a, String> {
+        Box::pin(async move { self.script.read_link.get() })
     }
-    fn hard_link(&self, _: &str, _: &str) -> io::Result<()> {
-        self.write_op()
+    fn hard_link<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn chmod(&self, _: &str, _: u32) -> io::Result<()> {
-        self.write_op()
+    fn chmod<'a>(&'a self, _: &'a str, _: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
-    fn set_times(&self, _: &str, _: Option<SystemTime>, _: Option<SystemTime>) -> io::Result<()> {
-        self.write_op()
+    fn set_times<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move { self.write_op() })
     }
 }
 

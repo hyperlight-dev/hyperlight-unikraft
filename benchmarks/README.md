@@ -34,6 +34,21 @@ CI runs every mode on Linux and Windows and charts the results per host OS at <h
 
 ## Notes
 
+The opt-in Rust driving benchmarks cover synchronous calls, async fan-out,
+timers and ready/delayed TCP/UDP peers:
+
+```sh
+cargo test --release --test driving_bench -- --ignored --nocapture --test-threads=1
+```
+
+`async_submission_baseline` measures unprofiled sync calls, immediately ready
+async calls with 1/16/64 callers, and four 40-KiB calls. Boot and ten warmups
+per workload are excluded; each row reports sample count, median and p95.
+For before/after comparisons use identical harnesses and rootfs images,
+separately built and preserved executables (the kernel is embedded), and
+alternating runs.
+`async_driving_baseline` also enables profiling to report VM-entry counts.
+
 **RSS:** The CLI reports `RssAnon` from `/proc/self/status` on Linux and the private working set (`GetProcessMemoryInfo`) on Windows — private resident memory only. This is the density-relevant metric: it scales linearly with VM count. Guest memory is backed differently on the two (anonymous mmap on Linux, file mapping on Windows), so values are comparable within an OS, not across.
 
 **Snapshot size:** Reported as total bytes on disk (recursive `stat` of the snapshot directory). Same value on all platforms.

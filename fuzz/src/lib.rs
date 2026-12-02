@@ -94,8 +94,8 @@ impl RawCall {
     /// Make the call: it fails, before any handler runs, unless it names a
     /// host function with arguments of its parameter types, and then it
     /// succeeds, as the host functions answer every failure with an errno.
-    /// Returns the name called, the arguments and the reply when it was
-    /// made.
+    /// Checks transport replies directly. Immediate async replies are
+    /// normalized to their synchronous operation for the target's checks.
     pub fn call(self, calls: &HostCalls) -> Option<(String, Vec<ParameterValue>, ReturnValue)> {
         let name = match self.function {
             Ok(i) => {
@@ -115,7 +115,29 @@ impl RawCall {
                     fits,
                     "{name}: called with {types:?}, which it does not take"
                 );
-                Some((name, self.args, reply))
+                match name.as_str() {
+                    "net_wait_async" | "net_connect_async" | "net_send_async"
+                    | "net_sendto_async" => {
+                        let reply = bytes(&name, reply);
+                        match reply.as_slice() {
+                            [0, status @ ..] if status.len() == 4 => {
+                                let status = i32::from_le_bytes(status.try_into().unwrap());
+                                check_status(&name, status);
+                                Some((
+                                    name.strip_suffix("_async").unwrap().to_string(),
+                                    self.args,
+                                    ReturnValue::Int(status),
+                                ))
+                            }
+                            [2, id @ ..] if id.len() == 8 => {
+                                assert_ne!(u64::from_le_bytes(id.try_into().unwrap()), 0);
+                                None
+                            }
+                            _ => panic!("{name}: invalid async reply {reply:?}"),
+                        }
+                    }
+                    _ => Some((name, self.args, reply)),
+                }
             }
             Err(e) => {
                 assert!(!fits, "{name}: a call of the right shape failed: {e}");
@@ -134,4 +156,22 @@ pub fn open_fds() -> usize {
     std::fs::read_dir("/dev/fd")
         .expect("list the open file descriptors")
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_calls_normalize_async_errors() {
+        let calls = HostCalls::new(&[], None, None).unwrap();
+        let (name, _, reply) = RawCall {
+            function: Err("net_send_async".into()),
+            args: vec![ParameterValue::Int(-1), ParameterValue::VecBytes(vec![])],
+        }
+        .call(&calls)
+        .unwrap();
+        assert_eq!(name, "net_send");
+        assert!(int(&name, reply) < 0);
+    }
 }

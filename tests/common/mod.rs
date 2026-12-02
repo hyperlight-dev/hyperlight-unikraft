@@ -19,8 +19,9 @@ use hyperlight_unikraft::{Error, Exec, ListenPorts, NetworkPolicy, SandboxBuilde
 /// thread: each Hyperlight guest log message (target `hyperlight_guest`)
 /// as `[<library>] <message> (<file>:<line>)`.
 #[allow(dead_code)]
-pub fn guest_log<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+pub async fn guest_log<R>(f: impl std::future::Future<Output = R>) -> (R, Vec<String>) {
     use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::{Context, SubscriberExt};
 
     #[derive(Default)]
@@ -71,9 +72,40 @@ pub fn guest_log<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
 
     let lines = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Keep(lines.clone()));
-    let result = tracing::subscriber::with_default(subscriber, f);
+    let result = f.with_subscriber(subscriber).await;
     let lines = std::mem::take(&mut *lines.lock().unwrap());
     (result, lines)
+}
+
+// Python's high-level helper only accepts its driver thread. Exercise
+// independent guest waiters through the same driver ioctl ABI.
+#[allow(dead_code)]
+pub const RAW_HOST_CALL: &str = r#"
+import array, fcntl, os, struct, threading
+fd = os.open("/dev/hlcall", os.O_RDWR)
+def raw_call(name, args=b"[]", capacity=1024):
+    name = array.array("B", name.encode())
+    args = array.array("B", args)
+    out = array.array("B", b"\0" * capacity)
+    request = bytearray(struct.pack("=7Q", name.buffer_info()[0], len(name),
+                        args.buffer_info()[0], len(args), out.buffer_info()[0], len(out), 0))
+    fcntl.ioctl(fd, 0xc0384803, request)
+    n = struct.unpack("=7Q", request)[6]
+    result = out.tobytes()[:n]
+    assert result[0] == 0, result
+    return result[1:]
+"#;
+
+/// Calling-thread CPU time, quantized to Linux USER_HZ (10 ms) ticks.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn thread_cpu_time() -> std::time::Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("procfs");
+    let rest = &stat[stat.rfind(')').expect("stat format") + 2..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // utime/stime are fields 14/15; the suffix starts at field 3.
+    let ticks = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    std::time::Duration::from_millis(ticks * 10)
 }
 
 #[allow(dead_code)]
@@ -198,7 +230,7 @@ pub const UNUSED_PORT: u16 = 19999;
 
 /// Helper: run the policy probe inside the guest and return the output.
 #[allow(dead_code)]
-pub fn net_probe(
+pub async fn net_probe(
     policy: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
     host: &str,
@@ -217,7 +249,7 @@ pub fn net_probe(
         "HOST = {host:?}; PORT = {port}\n{}",
         include_str!("../../examples/python/net_policy_probe.py"),
     );
-    let _ = sandbox.run(&*code);
+    let _ = sandbox.run(&*code).await;
     sandbox.drain_output()
 }
 
@@ -235,7 +267,7 @@ pub fn net_probe(
 /// output, and a retry is a warning naming the example, so a guest that
 /// makes the service fail does not pass quietly.
 #[allow(dead_code)]
-pub fn run_http_get(builder: impl Fn() -> SandboxBuilder, exec: Exec) -> String {
+pub async fn run_http_get(builder: impl Fn() -> SandboxBuilder, exec: Exec) -> String {
     use std::fmt::Write as _;
     use std::io::Write as _;
 
@@ -247,7 +279,7 @@ pub fn run_http_get(builder: impl Fn() -> SandboxBuilder, exec: Exec) -> String 
             Ok(sandbox) => sandbox,
             Err(e) => panic!("the HTTP GET sandbox did not boot: {e:?}\n{output}"),
         };
-        let result = sandbox.run(exec.clone());
+        let result = sandbox.run(exec.clone()).await;
         let out = sandbox.drain_output();
         drop(sandbox);
         let _ = write!(output, "--- attempt {attempt} ---\n{out}");
@@ -293,7 +325,7 @@ pub fn run_http_get(builder: impl Fn() -> SandboxBuilder, exec: Exec) -> String 
             std::io::stderr(),
             "{prefix}{example}: HTTP GET attempt {attempt} of {ATTEMPTS} got a server error, trying again in {pause} s",
         );
-        std::thread::sleep(std::time::Duration::from_secs(pause));
+        tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
     }
     output
 }

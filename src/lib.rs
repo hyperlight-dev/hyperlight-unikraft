@@ -7,14 +7,21 @@
 //! ```no_run
 //! use hyperlight_unikraft::SandboxBuilder;
 //!
-//! let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
-//!     .scratch_mb(256)
-//!     .boot()?;
-//! sandbox.run("print('hello')")?;
-//! let output = sandbox.drain_output();
-//! assert!(output.contains("hello"));
-//! # Ok::<(), hyperlight_unikraft::Error>(())
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> hyperlight_unikraft::Result<()> {
+//!     let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+//!         .scratch_mb(256)
+//!         .boot()?;
+//!     sandbox.run("print('hello')").await?;
+//!     let output = sandbox.drain_output();
+//!     assert!(output.contains("hello"));
+//!     Ok(())
+//! }
 //! ```
+//!
+//! Driving methods are async and require Tokio's time and I/O drivers.
+//! There is no separate blocking driver. Boot, submission, snapshots and
+//! restore remain synchronous and may enqueue work for the next async step.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -38,6 +45,8 @@ pub use hyperlight_host::{HostFunctions, sandbox::snapshot::Snapshot};
 
 use tracing::{debug, info};
 
+mod async_batch;
+mod async_calls;
 mod cgroup;
 #[cfg(feature = "cpio")]
 pub mod cpio;
@@ -45,13 +54,15 @@ mod errno;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+mod hostconsole;
 mod hostfs;
 mod hostnet;
 pub mod net_policy;
 mod profile;
+mod timer;
 
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
-pub use hostfs::{DirEntry, FileStat, FsBackend, S_IFDIR, S_IFMT, S_IFREG};
+pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
 pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
     ResolveError,
@@ -68,6 +79,13 @@ pub use profile::Profile;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// This kernel lacks the async transport and restore interruption required
+    /// by user host functions, including synchronous registrations.
+    #[error("the kernel does not support async host calls with restore interruption")]
+    AsyncHostCallsUnsupported,
+    /// A host readiness wait failed.
+    #[error("waiting for guest I/O: {0}")]
+    Wait(#[source] std::io::Error),
     /// The driver reported the call failed, with the status it gave (see
     /// [`Yield::CallFailed`]).  The guest is alive; its output has the
     /// details.
@@ -189,8 +207,22 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub type HostFunction =
     Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static>;
 
+fn closure_handler<F, Fut>(function: F) -> async_calls::Handler
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
+{
+    Arc::new(move |args| Box::pin(function(args)))
+}
+
 /// The host functions a sandbox offers, by name.
-type HostFunctionTable = Arc<std::collections::BTreeMap<String, HostFunction>>;
+#[derive(Clone)]
+enum RegisteredHostFunction {
+    Sync(HostFunction),
+    Async(async_calls::Handler),
+}
+
+type HostFunctionTable = Arc<std::collections::BTreeMap<String, RegisteredHostFunction>>;
 
 /// The function [`SandboxBuilder::on_interrupt_handle`] stores.  The mutex
 /// keeps the builder `Sync` without asking that of the function, which is
@@ -207,7 +239,12 @@ const HOST_CALL_ERR: u8 = 1;
 /// empty name, which no function can have, lists the registered names one
 /// per line: how a driver learns what to offer before anything is called
 /// (the quickjs driver builds its `host:` modules from it).
-fn dispatch_host_call(table: &HostFunctionTable, name: &str, args: &[u8]) -> Vec<u8> {
+fn dispatch_host_call(
+    table: &HostFunctionTable,
+    inbox: &Mutex<async_calls::Inbox>,
+    name: &str,
+    args: &[u8],
+) -> Vec<u8> {
     // The name is the guest's: quoted in an error, it is cut short, so a
     // long one cannot push the reply past what the guest can take.
     let shown = || name.chars().take(128).collect::<String>();
@@ -219,11 +256,37 @@ fn dispatch_host_call(table: &HostFunctionTable, name: &str, args: &[u8]) -> Vec
             .join("\n"))
     } else {
         match (table.get(name), std::str::from_utf8(args)) {
-            (Some(f), Ok(args)) => f(args),
+            (Some(function), Ok(args)) => {
+                let function = function.clone();
+                let handler = closure_handler(move |args: String| {
+                    let function = function.clone();
+                    async move {
+                        match function {
+                            RegisteredHostFunction::Sync(f) => f(&args),
+                            RegisteredHostFunction::Async(f) => f(args).await,
+                        }
+                    }
+                });
+                match inbox
+                    .lock()
+                    .unwrap()
+                    .submit(name.into(), args.into(), handler)
+                {
+                    Ok(id) => {
+                        return async_calls::pending_reply(id);
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             (Some(_), Err(_)) => Err(format!("{}: the arguments are not UTF-8 text", shown())),
             (None, _) => Err(format!("no host function {:?}", shown())),
         }
     };
+    encode_host_reply(name, reply)
+}
+
+fn encode_host_reply(name: &str, reply: std::result::Result<String, String>) -> Vec<u8> {
+    let shown = || name.chars().take(128).collect::<String>();
     let (tag, text) = match reply {
         Ok(text) => (HOST_CALL_OK, text),
         Err(message) => (HOST_CALL_ERR, message),
@@ -475,10 +538,6 @@ const H2G_POOL_PAGES: usize = H2G_BUFFERS * H2G_BUFFER_SIZE / PAGE_SIZE;
 /// ([`Error::CallTooLarge`]).
 pub const CALL_PAYLOAD_MAX: usize = GUEST_CALL_MAX - 4096;
 
-// Hyperlight keeps one H2G buffer spare for a call with byte parameters;
-// hluk's guest functions (`step`, `Exec`, `Call`, ...) take strings and
-// integers only, and the kernel serves no other, so every buffer is the
-// call's.
 const _: () = {
     assert!(HOST_CALL_MAX >= 64 * 1024);
     // A guest function call can be as large as a host call's whole
@@ -957,11 +1016,14 @@ impl Mount {
     /// # use std::sync::Arc;
     /// # use hyperlight_unikraft::{FsBackend, Mount, SandboxBuilder};
     /// # fn quota_backend() -> Arc<dyn FsBackend> { unimplemented!() }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
     ///     .mount(Mount::backend(quota_backend(), "/output", false))
     ///     .boot()?;
-    /// sandbox.run("open('/output/result.txt', 'w').write('42')")?;
+    /// sandbox.run("open('/output/result.txt', 'w').write('42')").await?;
     /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # }
     /// ```
     pub fn backend(
         backend: Arc<dyn FsBackend>,
@@ -1127,6 +1189,7 @@ impl Capture {
 /// and what they keep of it for the embedder ([`SandboxBuilder::output_limit`],
 /// [`SandboxBuilder::echo_output`]).
 struct Console {
+    pending: hostconsole::OutputQueue,
     /// Bytes each capture keeps between drains.
     limit: usize,
     /// Whether the output also goes to this process's stdout and stderr.
@@ -1147,6 +1210,7 @@ struct Console {
 impl Console {
     fn new(limit: usize, echo: bool, terminal: bool) -> Self {
         Self {
+            pending: hostconsole::OutputQueue::default(),
             limit,
             echo,
             terminal: terminal.into(),
@@ -1204,6 +1268,7 @@ impl Console {
     /// character the snapshot's own timeline left cut short is dropped too
     /// (its end, should the restored guest write it, reads as U+FFFD).
     fn forget(&self) {
+        self.pending.clear();
         for decoder in self.decoders.lock().unwrap().iter_mut() {
             decoder.partial.clear();
         }
@@ -1255,9 +1320,9 @@ pub(crate) struct GuestConfig {
     result: Arc<Mutex<Option<Vec<u8>>>>,
     /// The embedder's functions, served through `HostCall`.
     host_functions: HostFunctionTable,
-    /// Whether to register `HostWriteErr`; off only to test a host
-    /// without it ([`SandboxBuilder::without_host_write_err`]).
-    host_write_err: bool,
+    async_inbox: Arc<Mutex<async_calls::Inbox>>,
+    batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
+    halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
     /// Where this sandbox's time goes (off unless asked for).
@@ -1306,7 +1371,9 @@ impl GuestConfig {
             events: Arc::new(Mutex::new(Vec::new())),
             result: Arc::new(Mutex::new(None)),
             host_functions: HostFunctionTable::default(),
-            host_write_err: true,
+            async_inbox: Arc::default(),
+            batch_filesystem: Mutex::default(),
+            halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
             env_version: std::sync::atomic::AtomicU64::new(next_env_version()),
@@ -1316,11 +1383,6 @@ impl GuestConfig {
     /// The embedder's host functions; set before [`register`](Self::register).
     fn with_host_functions(mut self, table: HostFunctionTable) -> Self {
         self.host_functions = table;
-        self
-    }
-
-    fn with_host_write_err(mut self, on: bool) -> Self {
-        self.host_write_err = on;
         self
     }
 
@@ -1470,11 +1532,7 @@ impl GuestConfig {
             move |msg: String| -> hyperlight_host::Result<i32> { write(msg.into_bytes()) },
         )?;
 
-        // Optional only so a test can stand in for a host without it, whose
-        // guest then sends standard error through HostWrite.
-        if self.host_write_err {
-            self.register_write(target, Stream::Err)?;
-        }
+        self.register_write(target, Stream::Err)?;
 
         let cmdline = self.cmdline.clone();
         let prof = self.profile.clone();
@@ -1639,7 +1697,9 @@ impl GuestConfig {
                 let _profile = prof.host("ReadStdin");
                 use std::io::Read;
                 let mut data = vec![0u8; 4096];
-                let n = std::io::stdin().read(&mut data).unwrap_or(0);
+                let n = std::io::stdin()
+                    .read(&mut data)
+                    .map_err(|error| hyperlight_host::new_error!("stdin read failed: {}", error))?;
                 data.truncate(n);
                 Ok(data)
             },
@@ -1659,15 +1719,7 @@ impl GuestConfig {
             "ConsoleIsTerminal",
             move |stream: i32| -> hyperlight_host::Result<i32> {
                 let _profile = prof.host("ConsoleIsTerminal");
-                use std::io::IsTerminal;
-                let terminal = console.echo
-                    && console.terminal.load(std::sync::atomic::Ordering::Relaxed)
-                    && match stream {
-                        0 => std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-                        1 => std::io::stderr().is_terminal(),
-                        _ => false,
-                    };
-                Ok(i32::from(terminal))
+                Ok(hostconsole::is_terminal(&console, stream))
             },
         )?;
 
@@ -1686,27 +1738,8 @@ impl GuestConfig {
                   bytes: Vec<u8>|
                   -> hyperlight_host::Result<i32> {
                 let _profile = prof.host("Yield");
-                let mut events = events.lock().unwrap();
-                // What the entry saw of the call in flight rides on its
-                // Yield, so a call costs no exit of its own: still running,
-                // or returned with its status and result.
-                if flags & YIELD_CALL_STARTED != 0 {
-                    events.push(Event::CallStarted);
-                }
-                if flags & YIELD_CALL_DONE != 0 {
-                    if !bytes.is_empty() {
-                        *result.lock().unwrap() = Some(bytes);
-                    }
-                    events.push(Event::Outcome(if status == 0 {
-                        Yield::CallDone
-                    } else {
-                        Yield::CallFailed { status }
-                    }));
-                }
-                // Keep the absolute deadline so time the host spends elsewhere
-                // counts against it and the guest timer still fires on schedule.
-                let until = (ns != 0).then(|| Instant::now() + Duration::from_nanos(ns));
-                events.push(Event::Outcome(Yield::Blocked { until }));
+                Self::record_yield(&events, &result, ns, flags, status, bytes)
+                    .map_err(|error| HyperlightError::Error(error.to_string()))?;
                 Ok(0)
             },
         )?;
@@ -1748,12 +1781,53 @@ impl GuestConfig {
         // The embedder's functions, all behind one name: the kernel
         // forwards a driver's HLCALL_IOC_HOSTCALL here as it is.
         let table = self.host_functions.clone();
+        let inbox = self.async_inbox.clone();
         let prof = self.profile.clone();
         target.register_host_function(
             "HostCall",
             move |name: String, args: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("HostCall");
-                Ok(dispatch_host_call(&table, &name, &args))
+                Ok(dispatch_host_call(&table, &inbox, &name, &args))
+            },
+        )?;
+        let inbox = self.async_inbox.clone();
+        target.register_host_function(
+            "AsyncHostCallInit",
+            move |version: u64| -> hyperlight_host::Result<u64> {
+                if version != async_calls::VERSION {
+                    return Err(HyperlightError::Error(
+                        "incompatible async host-call ABI".into(),
+                    ));
+                }
+                inbox.lock().unwrap().negotiated = true;
+                Ok(async_calls::VERSION)
+            },
+        )?;
+        let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
+        *self.batch_filesystem.lock().unwrap() = filesystem.clone();
+        let table = self.host_functions.clone();
+        let inbox = self.async_inbox.clone();
+        let net = self
+            .net
+            .clone()
+            .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+        let prof = self.profile.clone();
+        let console = self.console.clone();
+        target.register_host_function(
+            "AsyncHostCallBatch",
+            move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("AsyncHostCallBatch");
+                async_batch::submit(
+                    &bytes,
+                    &table,
+                    &net,
+                    &inbox,
+                    &filesystem,
+                    &console,
+                    &prof,
+                    false,
+                )
+                .map_err(|error| HyperlightError::Error(error.to_string()))
             },
         )?;
         let events = self.events.clone();
@@ -1789,10 +1863,14 @@ impl GuestConfig {
         // a guest saved under one and restored without it has its sockets
         // die on resume, and one saved without and restored under one gets
         // to use the network.
-        hostfs::register(target, &self.mounts, &self.profile)?;
         match &self.net {
-            Some(net) => hostnet::register(target, net, &self.profile)?,
-            None => hostnet::register(target, &Arc::new(hostnet::Net::disabled()), &self.profile)?,
+            Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
+            None => hostnet::register(
+                target,
+                &Arc::new(hostnet::Net::disabled()),
+                &self.profile,
+                &self.async_inbox,
+            )?,
         }
 
         Ok(())
@@ -1826,19 +1904,112 @@ impl GuestConfig {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
-        if let Err(e) = self.profile.entry(name, || sandbox.call::<()>(name, args)) {
-            // A guest stopped short (an abort, a crash, a cancel) poisons
-            // the sandbox: its timeline ends here, and a character it left
-            // cut short with it.  A call refused before the guest ran (too
-            // large for H2G, say) leaves it going, and the character too.
-            if sandbox.status().is_poisoned() {
-                self.console.finish();
+        let report = match self
+            .profile
+            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        {
+            Ok(report) => report,
+            Err(e) => {
+                // A guest stopped short (an abort, a crash, a cancel) poisons
+                // the sandbox: its timeline ends here, and a character it left
+                // cut short with it.  A call refused before the guest ran (too
+                // large for H2G, say) leaves it going, and the character too.
+                if sandbox.status().is_poisoned() {
+                    self.console.finish();
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
+        };
+        if !report.is_empty()
+            && let Err(error) = self.accept_halt_report(&report)
+        {
+            self.halt_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.async_inbox.lock().unwrap().clear();
+            self.console.finish();
+            return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
         let yielded = self.absorb()?;
         debug!(?yielded, name, "entry");
         Ok(yielded)
+    }
+
+    fn record_yield(
+        events: &Mutex<Vec<Event>>,
+        result: &Mutex<Option<Vec<u8>>>,
+        ns: u64,
+        flags: i32,
+        status: i32,
+        bytes: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let until = if ns == 0 {
+            None
+        } else {
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_nanos(ns))
+                    .ok_or_else(|| anyhow::anyhow!("guest deadline out of range"))?,
+            )
+        };
+        let mut events = events.lock().unwrap();
+        if flags & YIELD_CALL_STARTED != 0 {
+            events.push(Event::CallStarted);
+        }
+        if flags & YIELD_CALL_DONE != 0 {
+            if !bytes.is_empty() {
+                *result.lock().unwrap() = Some(bytes);
+            }
+            events.push(Event::Outcome(if status == 0 {
+                Yield::CallDone
+            } else {
+                Yield::CallFailed { status }
+            }));
+        }
+        events.push(Event::Outcome(Yield::Blocked { until }));
+        Ok(())
+    }
+
+    fn accept_halt_report(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let report = async_batch::HaltReport::decode(bytes)?;
+        self.async_inbox
+            .lock()
+            .unwrap()
+            .check_guest_ids(&report.ids)
+            .map_err(anyhow::Error::msg)?;
+        // Anchor the deadline before preparing host operations.
+        Self::record_yield(
+            &self.events,
+            &self.result,
+            report.ns,
+            report.flags,
+            report.status,
+            report.result.to_vec(),
+        )?;
+        if !report.batch.is_empty() {
+            let filesystem = self.batch_filesystem.lock().unwrap().clone();
+            let net = self
+                .net
+                .clone()
+                .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let ids = self.profile.time("halt submissions", || {
+                async_batch::submit(
+                    report.batch,
+                    &self.host_functions,
+                    &net,
+                    &self.async_inbox,
+                    &filesystem,
+                    &self.console,
+                    &self.profile,
+                    true,
+                )
+            })?;
+            let mut inbox = self.async_inbox.lock().unwrap();
+            for (record, guest_id) in ids.as_chunks::<12>().0.iter().zip(report.ids) {
+                let id = u64::from_le_bytes(record[..8].try_into()?);
+                inbox.bind_guest_id(id, guest_id);
+            }
+        }
+        Ok(())
     }
 
     /// Take the events of the entry that just halted, in order, fold them
@@ -1907,35 +2078,6 @@ impl GuestConfig {
     /// could watch, will ever change its state.
     fn can_wake(&self) -> bool {
         self.next_wakeup_at().is_some() || self.net.as_ref().is_some_and(|n| n.has_waitable())
-    }
-
-    /// Park the host until the guest may be runnable again: its next timer
-    /// is due, or one of its host sockets is ready.  Waits at most `cap`,
-    /// or without limit for `None`.  Returns `false` if the cap ran out
-    /// first, or if there was nothing to wait for.
-    ///
-    /// The VM is halted throughout; the host thread sits in `poll(2)` on
-    /// the guest's sockets (a plain sleep when it has none).
-    fn wait_runnable(&self, cap: Option<Duration>) -> bool {
-        let deadline = self.next_wakeup_at();
-        let to_timer = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let dur = match (to_timer, cap) {
-            (Some(t), Some(c)) => Some(t.min(c)),
-            (Some(t), None) => Some(t),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
-        let woke_on_io = match (dur, &self.net) {
-            (Some(d), _) if d.is_zero() => false,
-            (_, Some(net)) => net.wait_ready(dur),
-            (Some(d), None) => {
-                std::thread::sleep(d);
-                false
-            }
-            // No timer, no cap, no sockets: nothing could end the wait.
-            (None, None) => false,
-        };
-        woke_on_io || deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -2148,7 +2290,6 @@ fn assemble_sandbox(
     listen_ports: Option<ListenPorts>,
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
-    host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
 ) -> Result<(UninitializedSandbox, GuestConfig)> {
@@ -2225,7 +2366,6 @@ fn assemble_sandbox(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_host_write_err(host_write_err)
     .with_console(console);
 
     config.register(&mut usandbox)?;
@@ -2250,14 +2390,17 @@ fn assemble_sandbox(
 /// ```no_run
 /// use hyperlight_unikraft::{SandboxBuilder, Mount, NetworkPolicy};
 ///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> hyperlight_unikraft::Result<()> {
 /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
 ///     .scratch_mb(256)
 ///     .mount(Mount::ro("/data", "/mnt/data"))
 ///     .network(NetworkPolicy::AllowAll)
 ///     .env("GREETING", "hi")
 ///     .boot()?;
-/// sandbox.run("import os; print(os.environ['GREETING'])")?;
-/// # Ok::<(), hyperlight_unikraft::Error>(())
+/// sandbox.run("import os; print(os.environ['GREETING'])").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct SandboxBuilder {
     kernel: Option<PathBuf>,
@@ -2274,9 +2417,8 @@ pub struct SandboxBuilder {
     listen_redirect: Option<IpAddr>,
     env_vars: Vec<(String, String)>,
     resolv_conf: Option<String>,
-    host_functions: std::collections::BTreeMap<String, HostFunction>,
+    host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
     profile: Option<bool>,
-    host_write_err: bool,
     output_limit: usize,
     echo_output: bool,
     console_terminal: bool,
@@ -2308,7 +2450,6 @@ impl SandboxBuilder {
             resolv_conf: None,
             host_functions: std::collections::BTreeMap::new(),
             profile: None,
-            host_write_err: true,
             output_limit: usize::MAX,
             echo_output: true,
             console_terminal: false,
@@ -2506,23 +2647,69 @@ impl SandboxBuilder {
     ///
     /// ```no_run
     /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/quickjs.cpio")
     ///     .host_function("math.add", |args| {
     ///         let [a, b]: [f64; 2] = serde_json::from_str(args).map_err(|e| e.to_string())?;
     ///         Ok((a + b).to_string())
     ///     })
     ///     .boot()?;
-    /// sandbox.run("import { add } from 'host:math'; console.log(add(2, 3))")?;
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// sandbox.run("import { add } from 'host:math'; console.log(add(2, 3))").await?;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// Registered with the sandbox, not the guest, so a guest restored from
     /// a snapshot calls the functions of the builder that restores it.
+    /// Calls use the same batching and completion path as async handlers.
+    /// The callback runs lazily on the driving executor, outside VM entry;
+    /// keep it short and nonblocking. For blocking work, register an async
+    /// handler that explicitly offloads to a blocking pool.
     pub fn host_function<F>(mut self, name: impl Into<String>, function: F) -> Self
     where
         F: Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
     {
-        self.host_functions.insert(name.into(), Arc::new(function));
+        self.host_functions.insert(
+            name.into(),
+            RegisteredHostFunction::Sync(Arc::new(function)),
+        );
+        self
+    }
+
+    /// Register a host function whose work runs outside the VM entry.
+    ///
+    /// Arguments and results have the same JSON convention as
+    /// [`host_function`](Self::host_function). Only the calling guest
+    /// thread parks. Await [`AppSandbox::run`] or
+    /// [`AppSandbox::step`] to drive its future. The factory is
+    /// invoked lazily by the executor, so it may construct Tokio timers.
+    /// Sync and async registrations share a namespace; the last wins.
+    /// Restoring a pending-call snapshot interrupts unfinished calls with
+    /// EINTR; the host never invokes their factories again automatically.
+    ///
+    /// ```no_run
+    /// use hyperlight_unikraft::SandboxBuilder;
+    /// #[tokio::main(flavor = "current_thread")]
+    /// async fn main() -> hyperlight_unikraft::Result<()> {
+    ///     let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
+    ///         .async_host_function("later", |args| async move {
+    ///             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    ///             Ok(args)
+    ///         })
+    ///         .boot()?;
+    ///     sandbox.run("import hyperlight; hyperlight.call('later', 42)").await
+    /// }
+    /// ```
+    pub fn async_host_function<F, Fut>(mut self, name: impl Into<String>, function: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = std::result::Result<String, String>> + Send + 'static,
+    {
+        self.host_functions.insert(
+            name.into(),
+            RegisteredHostFunction::Async(closure_handler(function)),
+        );
         self
     }
 
@@ -2543,16 +2730,19 @@ impl SandboxBuilder {
     ///
     /// ```no_run
     /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio")
     ///     .output_limit(1 << 20)
     ///     .echo_output(false)
     ///     .boot()?;
     /// sandbox.drain_output(); // the boot's
-    /// sandbox.run("print('x' * (2 << 20))")?;
+    /// sandbox.run("print('x' * (2 << 20))").await?;
     /// let output = sandbox.take_output();
     /// assert_eq!(output.text.len(), 1 << 20);
     /// assert!(output.truncated());
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn output_limit(mut self, bytes: usize) -> Self {
         self.output_limit = bytes;
@@ -2623,22 +2813,14 @@ impl SandboxBuilder {
         self
     }
 
-    /// Leave out the `HostWriteErr` host function, as an older or
-    /// third-party host does: the guest's standard error then reaches
-    /// `HostWrite`.  For testing that fallback, on a fresh boot: a snapshot
-    /// saved with `HostWriteErr` will not restore without it.
-    #[doc(hidden)]
-    pub fn without_host_write_err(mut self) -> Self {
-        self.host_write_err = false;
-        self
-    }
-
     /// Register the host functions, bring the guest to a running state, and
     /// return it as a [`AppSandbox`].
     ///
     /// A fresh guest ([`from_initrd`](Self::from_initrd) /
     /// [`from_kernel`](Self::from_kernel)) is evolved (booted); a
     /// [`from_snapshot`](Self::from_snapshot) source is restored.
+    /// The entry itself needs no executor. Host calls queued during boot
+    /// or resume are driven by subsequent async driving methods.
     pub fn boot(self) -> Result<AppSandbox> {
         let Self {
             kernel,
@@ -2654,7 +2836,6 @@ impl SandboxBuilder {
             resolv_conf,
             host_functions,
             profile,
-            host_write_err,
             output_limit,
             echo_output,
             console_terminal,
@@ -2696,7 +2877,6 @@ impl SandboxBuilder {
                     listen_ports,
                     listen_redirect,
                     host_functions,
-                    host_write_err,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
@@ -2750,7 +2930,6 @@ impl SandboxBuilder {
                     listen_ports,
                     listen_redirect,
                     host_functions,
-                    host_write_err,
                     guest_log_level,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
@@ -2814,10 +2993,12 @@ impl SandboxBuilder {
         };
         let mut app = AppSandbox {
             sandbox,
+            async_calls: async_calls::PendingCalls::new(cfg.async_inbox.clone()),
             config: cfg,
             exited,
             pending: None,
             clean_scratch_bytes: 0,
+            async_poisoned: false,
         };
         if restored {
             // Put the image right for this host before anyone can observe
@@ -2827,6 +3008,7 @@ impl SandboxBuilder {
         } else {
             app.mark_clean()?;
         }
+        app.check_async_support()?;
         Ok(app)
     }
 }
@@ -2957,64 +3139,215 @@ pub struct AppSandbox {
     /// clean ([`dirty_bytes`](Self::dirty_bytes)): after the resume entry,
     /// so that what the kernel writes to resume is not the guest's.
     clean_scratch_bytes: u64,
+    async_calls: async_calls::PendingCalls,
+    async_poisoned: bool,
+}
+
+struct AsyncDriveDropGuard<'a> {
+    sandbox: &'a mut AppSandbox,
+    finished: bool,
+}
+
+impl Drop for AsyncDriveDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.sandbox.async_poisoned = true;
+            self.sandbox.async_calls.clear();
+            self.sandbox.config.console.finish();
+            tracing::warn!("unfinished async drive dropped; sandbox poisoned (restore to recover)");
+        }
+    }
 }
 
 impl AppSandbox {
-    /// Execute code or a script file in the guest and wait for it to finish.
+    fn check_ready(&self) -> Result<()> {
+        if self.sandbox.status().is_unrecoverable() {
+            return Err(HyperlightError::UnrecoverableSandbox.into());
+        }
+        if self.async_poisoned
+            || self.sandbox.status().is_poisoned()
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(HyperlightError::PoisonedSandbox.into());
+        }
+
+        Ok(())
+    }
+
+    fn check_async_support(&self) -> Result<()> {
+        if !self.config.host_functions.is_empty()
+            && !self.config.async_inbox.lock().unwrap().negotiated
+        {
+            return Err(Error::AsyncHostCallsUnsupported);
+        }
+        Ok(())
+    }
+
+    /// Execute a call while driving async host functions, timers and I/O.
     ///
-    /// Accepts inline code (`"print('hi')"`), a file path
-    /// (`Exec::File("hello.py".into())`) or a guest command
-    /// ([`Exec::Guest`]).  The call is served by the guest's driver on its
-    /// own thread; meanwhile the host parks on the guest's timers and
-    /// sockets, costing no CPU, until the driver reports the call done.
+    /// Accepts inline code, a script file or a guest command (see [`Exec`]).
+    /// Submits the call and awaits [`step`](Self::step) until it finishes.
+    /// Errors if the guest has no driver ([`Error::NoDriver`]), its call fails
+    /// ([`Error::CallFailed`]), it exits before returning ([`Error::GuestExited`]),
+    /// or nothing can wake a guest that still owes a result ([`Error::Deadlocked`]).
     ///
-    /// ```no_run
-    /// # use hyperlight_unikraft::SandboxBuilder;
-    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio").boot()?;
-    /// sandbox.run("import time; time.sleep(2); print('later')")?;  // ~2 s, VM halted meanwhile
-    /// assert!(sandbox.drain_output().contains("later"));
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
-    /// ```
-    ///
-    /// Errors if the guest has no driver ([`Error::NoDriver`]), if the
-    /// driver reports the call failed ([`Error::CallFailed`], an uncaught
-    /// exception say), if the guest exits before the call returns
-    /// ([`Error::GuestExited`]), or if the guest deadlocks
-    /// ([`Error::Deadlocked`]): every thread blocked, no timer pending and
-    /// no host socket that could wake it.
-    pub fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
+    /// Requires a Tokio runtime with time and I/O enabled. Dropping the future
+    /// after it starts but before it completes poisons the sandbox and
+    /// drops its pending host calls. Restore a snapshot to recover.
+    /// VM entries remain synchronous; an executor timeout cannot interrupt
+    /// a CPU-bound guest. Use [`interrupt_handle`](Self::interrupt_handle).
+    pub async fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
         self.submit(exec)?;
         loop {
-            match self.step_with(None)? {
+            match self.step().await? {
                 Yield::CallDone => return Ok(()),
                 Yield::CallFailed { status } => return Err(Error::CallFailed { status }),
                 Yield::Exited { status } => return Err(Error::GuestExited { status }),
-                Yield::Blocked { .. } => {}
+                Yield::Blocked { .. } => tokio::task::yield_now().await,
             }
         }
     }
 
-    /// Call a function the guest has defined and wait for its result: a
-    /// handler loaded once (by a [`run`](Self::run), or in a warm snapshot)
-    /// and called many times with different input.  See [`Exec::Call`] for
-    /// what each image does with `function` and `input`.
+    /// Call a function the guest has defined and await its UTF-8 result.
+    ///
+    /// Load the handler with [`run`](Self::run) or from a warm snapshot.
+    /// See [`Exec::Call`] for each image's function and input conventions.
+    /// Runtime requirements, errors and cancellation are as for `run`;
+    /// a non-UTF-8 result returns [`Error::ResultNotText`].
     ///
     /// ```no_run
     /// # use hyperlight_unikraft::SandboxBuilder;
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/quickjs.cpio").boot()?;
-    /// sandbox.run("function greet(event) { return { message: 'Hello, ' + event.name } }")?;
-    /// let out = sandbox.call("greet", r#"{"name":"World"}"#)?;
+    /// sandbox.run("function greet(event) { return { message: 'Hello, ' + event.name } }").await?;
+    /// let out = sandbox.call("greet", r#"{"name":"World"}"#).await?;
     /// assert_eq!(out, r#"{"message":"Hello, World"}"#);
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # Ok(())
+    /// # }
     /// ```
-    ///
-    /// Errors as [`run`](Self::run) does, and with
-    /// [`Error::ResultNotText`] when the result is not UTF-8.
-    pub fn call(&mut self, function: &str, input: &str) -> Result<String> {
+    pub async fn call(&mut self, function: &str, input: &str) -> Result<String> {
         self.run(Exec::Call {
             function: function.to_string(),
             input: input.to_string(),
-        })?;
+        })
+        .await?;
+        self.take_text_result()
+    }
+
+    /// Drive an entry-point image until it exits and return its status.
+    ///
+    /// An idle driver image returns [`Error::NothingToJoin`].
+    /// Runtime requirements and cancellation are as for [`run`](Self::run).
+    pub async fn join(&mut self) -> Result<i32> {
+        self.check_ready()?;
+        if self.exited.is_none() && self.has_driver() && !self.config.call_in_flight() {
+            return Err(Error::NothingToJoin);
+        }
+        loop {
+            match self.step().await? {
+                Yield::Exited { status } => return Ok(status),
+                Yield::CallDone | Yield::CallFailed { .. } if self.has_driver() => {
+                    return Err(Error::NothingToJoin);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Wait asynchronously for work, then run the guest to its next boundary.
+    ///
+    /// Host-call completions, timers and socket readiness share one futures
+    /// set. Ready events are coalesced with batched replies into one entry.
+    /// Dropping the future during its wait poisons the sandbox and drops
+    /// pending operations. An explicit restore is required to reuse it.
+    /// An idle driver with nothing to wait for returns `Blocked` immediately.
+    ///
+    /// Requires Tokio's time and I/O drivers. This has no timeout argument.
+    /// Cancelling it with `tokio::time::timeout` poisons the sandbox; it is not
+    /// a bounded probe. Keep the future alive to wait again without cancellation.
+    pub async fn step(&mut self) -> Result<Yield> {
+        self.check_ready()?;
+        let mut drive = AsyncDriveDropGuard {
+            sandbox: self,
+            finished: false,
+        };
+        let result = drive.sandbox.step_inner().await;
+        drive.finished = result.is_ok();
+        result
+    }
+
+    async fn step_inner(&mut self) -> Result<Yield> {
+        use futures::future::poll_fn;
+
+        if let Some(y) = self.pending.take() {
+            return Ok(y);
+        }
+        if let Some(exit) = self.exited {
+            return Ok(exit);
+        }
+        if !self.async_calls.is_pending()
+            && self
+                .config
+                .net
+                .as_ref()
+                .is_some_and(|net| net.needs_async_wait())
+        {
+            let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
+            if !matches!(self.note(yielded), Yield::Blocked { .. }) {
+                return Ok(yielded);
+            }
+            if self
+                .config
+                .net
+                .as_ref()
+                .is_some_and(|net| net.needs_async_wait())
+            {
+                return Err(Error::Wait(std::io::Error::other(
+                    "the kernel did not submit an asynchronous network wait",
+                )));
+            }
+        }
+        self.async_calls.set_timer(self.config.next_wakeup_at());
+        if !self.async_calls.is_pending() && !self.config.can_wake() {
+            if self.config.call_in_flight() || !self.has_driver() {
+                return Err(Error::Deadlocked);
+            }
+            return Ok(Yield::Blocked { until: None });
+        }
+        let completed = poll_fn(|cx| self.async_calls.poll_batch(cx))
+            .await
+            .map_err(Error::Wait)?
+            == async_calls::Wake::Calls;
+        let result = if completed {
+            self.config.enter(
+                &mut self.sandbox,
+                "step_async",
+                (self.async_calls.take_batch(),),
+            )
+        } else {
+            self.config.enter(&mut self.sandbox, "step", ())
+        };
+        match result {
+            Ok(yielded) => {
+                if completed {
+                    self.async_calls.delivered();
+                }
+                Ok(self.note(yielded))
+            }
+            Err(error) => {
+                if self.sandbox.status().is_poisoned() {
+                    self.async_calls.clear();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn take_text_result(&self) -> Result<String> {
         let bytes = self.take_result().unwrap_or_default();
         String::from_utf8(bytes).map_err(|e| {
             // Put it back, so take_result hands it over as bytes.
@@ -3031,46 +3364,6 @@ impl AppSandbox {
         self.config.result.lock().unwrap().take()
     }
 
-    /// Keep the guest running until its process exits, and return its exit
-    /// status.
-    ///
-    /// For an entry-point workload, where the program is the guest's PID 1
-    /// and there is nothing to dispatch:
-    ///
-    /// ```no_run
-    /// # use hyperlight_unikraft::{ListenPorts, NetworkPolicy, SandboxBuilder};
-    /// let mut sandbox = SandboxBuilder::from_initrd("rootfs/counter.cpio")
-    ///     .entry("/bin/server --port 80")
-    ///     .network(NetworkPolicy::AllowAll)
-    ///     .listen_ports(ListenPorts::from_ports([80]))
-    ///     .boot()?;                 // returns at the server's first accept()
-    /// let status = sandbox.join()?; // returns when the server process exits
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
-    /// ```
-    ///
-    /// Errors at once on a driver image with no call in flight
-    /// ([`Error::NothingToJoin`]): a driver waiting for calls never exits
-    /// on its own, so the join could never return.  Use [`run`](Self::run)
-    /// or [`submit`](Self::submit) there.  Also errors if the guest
-    /// deadlocks ([`Error::Deadlocked`], see [`run`](Self::run)).
-    pub fn join(&mut self) -> Result<i32> {
-        if self.exited.is_none() && self.has_driver() && !self.config.call_in_flight() {
-            return Err(Error::NothingToJoin);
-        }
-        loop {
-            match self.step_with(None)? {
-                Yield::Exited { status } => return Ok(status),
-                // A driver's call finished, but a driver never exits on its
-                // own, so there is nothing more to join -- report it rather
-                // than loop forever on an idle driver.
-                Yield::CallDone | Yield::CallFailed { .. } if self.has_driver() => {
-                    return Err(Error::NothingToJoin);
-                }
-                Yield::CallDone | Yield::CallFailed { .. } | Yield::Blocked { .. } => {}
-            }
-        }
-    }
-
     /// Hand the driver a call without waiting for it to finish.
     ///
     /// The call is delivered by one VM entry, so the guest runs until it
@@ -3078,23 +3371,31 @@ impl AppSandbox {
     /// [`step`](Self::step); [`Yield::CallDone`] marks the return.  This is
     /// how to keep the boundaries for yourself: to talk to a server the
     /// script started, or to checkpoint in the middle of the call.
+    /// Queued host calls are not polled here, even outside a Tokio runtime;
+    /// await [`step`](Self::step) to drive them.
+    /// Socket creation and listener setup can themselves queue host calls.
+    /// Wait for an explicit guest readiness signal before connecting a peer;
+    /// returning from `submit` does not mean the server is listening yet.
     ///
     /// ```no_run
-    /// # use std::time::Duration;
     /// # use hyperlight_unikraft::{SandboxBuilder, Yield};
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> hyperlight_unikraft::Result<()> {
     /// # let mut sandbox = SandboxBuilder::from_initrd("rootfs/python.cpio").boot()?;
     /// sandbox.submit("import select; print('a'); select.select([], [], [], 1); print('b')")?;
     /// // 'a' is printed and the script is parked on its one-second wait.
-    /// let y = sandbox.step(Duration::from_secs(5))?;
+    /// let y = sandbox.step().await?;
     /// // Waited ~1 s (VM halted), re-entered, 'b' printed, script returned.
     /// assert_eq!(y, Yield::CallDone);
-    /// # Ok::<(), hyperlight_unikraft::Error>(())
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// Errors if the guest has exited ([`Error::GuestExited`]), has no
     /// driver ([`Error::NoDriver`]), or already has a call in flight
     /// ([`Error::CallInFlight`]: the kernel serves one at a time).
     pub fn submit(&mut self, exec: impl Into<Exec>) -> Result<()> {
+        self.check_ready()?;
         self.ensure_running()?;
         // The kernel would reject it too (nothing reads /dev/hlcall);
         // refusing here is earlier and says why.
@@ -3203,61 +3504,13 @@ impl AppSandbox {
         Ok(())
     }
 
-    /// Remember an exit; everything else needs no bookkeeping.
+    /// Remember an exit.
     fn note(&mut self, yielded: Yield) -> Yield {
         if let Yield::Exited { .. } = yielded {
+            self.async_calls.clear();
             self.exited = Some(yielded);
         }
         yielded
-    }
-
-    /// Advance the guest by one step.
-    ///
-    /// Waits until the guest may be runnable again (its next timer is due,
-    /// or one of its host sockets is readable), at most `timeout`; then
-    /// enters the VM, lets the scheduler run until every guest thread is
-    /// blocked, and returns why it stopped.  If `timeout` runs out first
-    /// nothing has changed, and the last [`Yield::Blocked`] is returned
-    /// without entering, so `Duration::ZERO` is a non-blocking probe.
-    ///
-    /// The VM is halted for the whole wait; the host thread sits in
-    /// `poll(2)`.  [`run`](Self::run) and [`join`](Self::join) are loops
-    /// over this with no bound: they wait until a timer or a socket wakes
-    /// the guest, and fail if nothing could.
-    ///
-    /// Errors if the guest is deadlocked ([`Error::Deadlocked`]): nothing
-    /// can wake it and something is owed that only it can produce (see
-    /// [`run`](Self::run)).
-    pub fn step(&mut self, timeout: Duration) -> Result<Yield> {
-        self.step_with(Some(timeout))
-    }
-
-    /// [`step`](Self::step) with an optional bound; `None` waits until the
-    /// guest can run, however long that takes, and returns at once when
-    /// nothing could ever wake it (see [`GuestConfig::can_wake`]).
-    fn step_with(&mut self, timeout: Option<Duration>) -> Result<Yield> {
-        if let Some(y) = self.pending.take() {
-            return Ok(y);
-        }
-        if let Some(exit) = self.exited {
-            return Ok(exit);
-        }
-        // A guest nothing can wake -- no timer, no live host socket -- while
-        // something is owed that only it can produce (a call's return, or
-        // an entry-point workload's exit) is stuck for good: waiting any
-        // longer, for any timeout, would be waiting forever.  A driver
-        // idle between calls is not that; the host wakes it by submitting.
-        if !self.config.can_wake() && (self.config.call_in_flight() || !self.config.has_driver()) {
-            return Err(Error::Deadlocked);
-        }
-        // Wait for the guest to become runnable.
-        if !self.config.wait_runnable(timeout) {
-            return Ok(Yield::Blocked {
-                until: self.config.next_wakeup_at(),
-            });
-        }
-        let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
-        Ok(self.note(yielded))
     }
 
     /// Capture the guest at the current boundary: every parked thread, the
@@ -3269,11 +3522,23 @@ impl AppSandbox {
     ///
     /// Errors with [`Error::GuestExited`] once the guest process has
     /// exited: there is nothing left to resume.
+    ///
+    /// Pending host calls are allowed. Taking the snapshot does not cancel or
+    /// poll the original calls. Unfinished calls in the restored
+    /// branch return EINTR without invoking host handlers. Completed but undelivered host
+    /// results are interrupted too. Already-delivered guest results are preserved.
+    /// This does not undo external effects or make arbitrary retries safe.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
-        self.ensure_running()?;
+        self.check_snapshot()?;
         let snapshot = self.sandbox.snapshot()?;
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    fn check_snapshot(&self) -> Result<()> {
+        self.check_ready()?;
+        self.ensure_running()?;
+        Ok(())
     }
 
     /// [`snapshot`](Self::snapshot), but with `mb` MiB of scratch: this
@@ -3298,8 +3563,8 @@ impl AppSandbox {
     ///   sandbox's next entry, and [`restore`](Self::restore) of the
     ///   snapshot, fail with `Error::Hyperlight(GuestAborted)`; until a
     ///   restore of a snapshot that fits recovers the sandbox, a snapshot
-    ///   fails with `Error::Hyperlight(PoisonedSandbox)`, and after a failed
-    ///   restore a guest function call fails with [`Error::NoDriver`].  A
+    ///   fails with `Error::Hyperlight(PoisonedSandbox)`, as does a guest
+    ///   function call after a failed restore.  A
     ///   new sandbox booted from the snapshot fails to boot, with
     ///   `Error::Hyperlight(GuestAborted)`.
     /// - Scratch also holds the transport, page tables and the kernel's own
@@ -3316,7 +3581,7 @@ impl AppSandbox {
     /// - Errors with [`Error::GuestExited`] once the guest process has
     ///   exited.
     pub fn snapshot_with_scratch_mb(&mut self, mb: usize) -> Result<Arc<Snapshot>> {
-        self.ensure_running()?;
+        self.check_snapshot()?;
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
         let snapshot = self.sandbox.snapshot_with_options(&options)?;
         // The sandbox continues from the capture, on its scratch size.
@@ -3348,12 +3613,11 @@ impl AppSandbox {
     ///
     /// The sandbox takes the snapshot's scratch size.  If a resized
     /// snapshot is too small for the kernel, the restore fails, and until a
-    /// restore of a snapshot that fits succeeds, guest function calls fail
-    /// with [`Error::NoDriver`], snapshots with
-    /// `Error::Hyperlight(PoisonedSandbox)`, and [`step`](Self::step) and
-    /// [`join`](Self::join) with [`Error::Deadlocked`].
+    /// restore of a snapshot that fits succeeds, guest function calls,
+    /// snapshots and driving fail with `Error::Hyperlight(PoisonedSandbox)`.
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
         let recorded = snapshot_scratch_mb(&snapshot);
+        self.async_poisoned = true;
         let sandbox = &mut self.sandbox;
         self.config
             .profile
@@ -3369,8 +3633,16 @@ impl AppSandbox {
         }
         self.exited = None;
         self.pending = None;
+        self.async_calls.clear();
+        self.config
+            .halt_failed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.config.async_inbox.lock().unwrap().negotiated = false;
         self.config.forget();
-        self.resume()
+        self.resume()?;
+        self.check_async_support()?;
+        self.async_poisoned = false;
+        Ok(())
     }
 
     /// [`restore`](Self::restore) with the snapshot read from `dir`, where
@@ -3483,7 +3755,6 @@ fn restore_snapshot(
     listen_ports: Option<ListenPorts>,
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
-    host_write_err: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
 ) -> Result<(Sandbox, GuestConfig)> {
@@ -3500,7 +3771,6 @@ fn restore_snapshot(
         listen_redirect,
     )
     .with_host_functions(host_functions)
-    .with_host_write_err(host_write_err)
     .with_console(console);
     let mut hf = HostFunctions::default();
     config.register(&mut hf)?;
@@ -3529,6 +3799,186 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    async fn pending_network_calls_are_interrupted_on_restore() {
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        for (socket_type, setup, operation) in [
+            ("SOCK_STREAM", "", "s.connect(('192.0.2.1', 9))"),
+            ("SOCK_DGRAM", "", "s.sendto(b'data', ('192.0.2.1', 9))"),
+            (
+                "SOCK_DGRAM",
+                "s.connect(('192.0.2.1', 9))\n",
+                "s.send(b'data')",
+            ),
+        ] {
+            let mut app = SandboxBuilder::from_initrd(&rootfs)
+                .network(NetworkPolicy::BlockList(
+                    BlockList::from_hosts(&["localhost"]).unwrap(),
+                ))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            // Python retries interrupted sends; restored connected sockets are dead.
+            let completion = if socket_type == "SOCK_STREAM" || !setup.is_empty() {
+                let error = if setup.is_empty() { "EINTR" } else { "EPIPE" };
+                format!(
+                    "try:\n    {operation}\n    raise AssertionError('not interrupted')\n\
+                     except OSError as e:\n    assert e.errno == errno.{error}, e\n"
+                )
+            } else {
+                // Python may retry EINTR before restored writable readiness
+                // has been published for this nonblocking datagram socket.
+                format!(
+                    "try:\n    assert {operation} == 4\n\
+                     except BlockingIOError as e:\n    assert e.errno == errno.EAGAIN, e\n"
+                )
+            };
+            app.run(format!(
+                "import socket, errno\ns = socket.socket(socket.AF_INET, socket.{socket_type})\n\
+                 s.setblocking(False)\n\
+                 {setup}\n\
+                 import select\n\
+                 if s.type == socket.SOCK_DGRAM: assert select.select([], [s], [], 1)[1]"
+            ))
+            .await
+            .unwrap();
+            app.submit(format!("{completion}s.close()\nprint('resumed')"))
+                .unwrap();
+            assert!(app.async_calls.is_pending());
+            let snapshot = app.snapshot().unwrap();
+            app.restore(snapshot).unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match app.step().await.unwrap() {
+                        Yield::Blocked { .. } => {}
+                        result => break result,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                Yield::CallDone,
+                "{operation}\n{}{}",
+                app.drain_output(),
+                app.drain_stderr()
+            );
+            assert!(app.drain_output().contains("resumed"));
+            if app.async_calls.is_pending() {
+                app.snapshot().unwrap();
+                assert_eq!(app.step().await.unwrap(), Yield::Blocked { until: None });
+            }
+            assert!(!app.async_calls.is_pending());
+            app.snapshot().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    fn restore_discards_prepared_replies() {
+        use futures::{FutureExt, future::poll_fn};
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        let mut app = SandboxBuilder::from_initrd(rootfs)
+            .async_host_function("work", |_| async { Ok("7".into()) })
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        app.submit(
+            "import hyperlight\ntry:\n    hyperlight.call('work')\n    raise AssertionError('stale result')\n\
+             except RuntimeError as e:\n    assert 'Interrupted system call' in str(e), e\n\
+             print('interrupted')"
+        ).unwrap();
+        assert_eq!(
+            poll_fn(|cx| app.async_calls.poll_batch(cx))
+                .now_or_never()
+                .unwrap()
+                .unwrap(),
+            async_calls::Wake::Calls
+        );
+        let snapshot = app.snapshot().unwrap();
+        app.restore(snapshot).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                loop {
+                    match app.step().await.unwrap() {
+                        Yield::CallDone => break,
+                        Yield::Blocked { .. } => {}
+                        other => panic!("{other:?}: {}", app.drain_output()),
+                    }
+                }
+            });
+        assert!(app.drain_output().contains("interrupted"));
+        app.snapshot().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
+    fn malformed_batches_do_not_partially_wake_waiters() {
+        let rootfs =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader/python-rootfs.cpio");
+        let mut app = SandboxBuilder::from_initrd(rootfs)
+            .async_host_function("wait", |_| std::future::pending())
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        app.submit("import hyperlight; assert hyperlight.call('wait') == 7")
+            .unwrap();
+        let mut valid = vec![
+            1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, b'7',
+        ];
+        valid[8..16].copy_from_slice(&(async_calls::GUEST_ID_BIT + 1).to_le_bytes());
+        let mut bad_version = valid.clone();
+        bad_version[0] = 2;
+        let mut unknown_id = valid.clone();
+        unknown_id[8] = 2;
+        let mut bad_length = valid.clone();
+        bad_length[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut duplicate = valid.clone();
+        duplicate[4] = 2;
+        duplicate.extend_from_slice(&valid[8..]);
+        let mut bad_tag = valid.clone();
+        bad_tag[20] = 2;
+        let mut bad_interrupt = valid.clone();
+        bad_interrupt[20] = 3;
+        let mut single_byte_interrupt = bad_interrupt.clone();
+        single_byte_interrupt[16..20].copy_from_slice(&1u32.to_le_bytes());
+        single_byte_interrupt.pop();
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        for batch in [
+            vec![],
+            bad_version,
+            unknown_id,
+            bad_length,
+            duplicate,
+            bad_tag,
+            bad_interrupt,
+            single_byte_interrupt,
+            valid[..valid.len() - 1].to_vec(),
+            trailing,
+        ] {
+            assert!(matches!(
+                app.config.enter(&mut app.sandbox, "step_async", (batch,)),
+                Err(Error::GuestSilent)
+            ));
+            assert!(app.config.call_in_flight());
+        }
+        assert_eq!(
+            app.config
+                .enter(&mut app.sandbox, "step_async", (valid,))
+                .unwrap(),
+            Yield::CallDone
+        );
+        app.async_calls.clear();
+    }
 
     /// OCI tags forbid `+`, so a `+build` suffix on the crate version would
     /// make every snapshot save panic.

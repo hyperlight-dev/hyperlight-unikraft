@@ -4,6 +4,8 @@ Single CPython test module runner for Hyperlight-Unikraft.
 Runs ONE test module via unittest and prints a structured RESULT line.
 The host-side conformance driver invokes this once per module via
 snapshot restore, so each module gets a fresh guest.
+Per-test progress and tracebacks are retained by the host and shown on failure,
+including the last started test when a module times out.
 
 Usage (inline via --exec):
   hluk snapshot exec <dir> --exec "MODULE='test_abc'; exec(open('/path/to/run_tests.py').read())"
@@ -13,6 +15,7 @@ inline code string, and this script is included in the rootfs.
 """
 import sys
 import time
+import traceback
 import unittest
 
 def run_module(mod_name):
@@ -26,6 +29,7 @@ def run_module(mod_name):
         print(f"RESULT {mod_name} status=SKIP tests=0 fail=0 error=0 skip=0 time={elapsed:.1f}")
         return
     except Exception:
+        traceback.print_exc(file=sys.stdout)
         elapsed = (time.monotonic() - t0) * 1000
         print(f"RESULT {mod_name} status=ERROR tests=0 fail=0 error=1 skip=0 time={elapsed:.1f}")
         return
@@ -38,9 +42,8 @@ def run_module(mod_name):
             print(f"RESULT {mod_name} status=SKIP tests=0 fail=0 error=0 skip=0 time={elapsed:.1f}")
             return
 
-        # Suppress test output — we parse the structured RESULT line
-        import io
-        runner = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0)
+        # The host prints this output only on failure, including timeouts.
+        runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2)
         result = runner.run(suite)
         elapsed = (time.monotonic() - t0) * 1000
 
@@ -53,6 +56,7 @@ def run_module(mod_name):
         print(f"RESULT {mod_name} status={status} tests={tests} fail={fail} error={error} skip={skip} time={elapsed:.1f}")
 
     except Exception as e:
+        traceback.print_exc(file=sys.stdout)
         elapsed = (time.monotonic() - t0) * 1000
         print(f"RESULT {mod_name} status=ERROR tests=0 fail=0 error=1 skip=0 time={elapsed:.1f}")
 

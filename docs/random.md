@@ -6,6 +6,14 @@ The guest has a cryptographically secure random source with the usual POSIX inte
 
 At boot the kernel keys a ChaCha20 generator (Unikraft's `ukrandom`) with 256 bits from the CPU's hardware random-number instructions (RDSEED/RDRAND).  On arm64 those instructions (RNDR) are optional and Apple's cores lack them, so the kernel asks the host instead: `GetRandomBytes`, from the host OS's generator.  `getrandom(2)`, `/dev/urandom` and `/dev/random` read from it and never block, and runtimes use them as on Linux: Python's `os.urandom`, `secrets` and `random` (which seeds itself from `os.urandom`), OpenSSL for TLS.  Each program also gets 16 bytes from it in its auxiliary vector (`AT_RANDOM`), which Go's runtime seeds from.
 
+With the Hyperlight entropy driver, runtime `/dev/hwrng` reads use batched
+host futures; host OS entropy acquisition runs on the blocking pool. Boot,
+restore and software-generator reseeding remain immediate because seeding
+must also work before scheduling and under the generator's spinlock.
+The Hyperlight driver installs a local legacy-devfs adapter for `/dev/hwrng`
+so successful read lengths are not mistaken for errno values; generic random
+and device libraries are unchanged.
+
 There is no periodic reseeding thread, and no way to seed the generator deterministically; reproducible randomness is an application concern (`random.Random(n)`).
 
 ## Snapshots
