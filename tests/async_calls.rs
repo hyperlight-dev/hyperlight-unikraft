@@ -1130,12 +1130,27 @@ listener.close()
         sandbox.restore(snapshot.clone()).unwrap();
     }
 
+    sandbox.submit(server).unwrap();
+    let port = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match recv.try_recv() {
+                Ok(port) => break port,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(error) => panic!("listening notification failed: {error}"),
+            }
+            assert!(matches!(
+                sandbox.step().await.unwrap(),
+                hyperlight_unikraft::Yield::Blocked { .. }
+            ));
+        }
+    })
+    .await
+    .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), sandbox.run(server))
+        tokio::time::timeout(Duration::from_millis(100), sandbox.join())
             .await
             .is_err()
     );
-    let port = recv.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(matches!(
         sandbox.step().await,
         Err(Error::Hyperlight(

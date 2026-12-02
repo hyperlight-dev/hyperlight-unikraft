@@ -86,7 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Nonblocking guest sends no longer return `EAGAIN` solely because the
+- Nonblocking guest datagram sends no longer return `EAGAIN` solely because the
   readiness worker has not published writability, which prevented .NET DNS
   resolution. Socket address queries use the original setup handle, and
   bind/connect/disconnect invalidate reactor duplicates rather than retaining

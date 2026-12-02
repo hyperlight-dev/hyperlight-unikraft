@@ -438,10 +438,11 @@ wait so new interests are scanned. A generation check closes the zero-result/
 park race. Host cancellation releases wait ownership immediately; dropping the
 old aborted future later cannot release its replacement's ownership.
 
-Sends attempt the nonblocking host operation without requiring cached
+Datagram sends attempt the nonblocking host operation without requiring cached
 writability first. An unpublished worker scan must not synthesize `EAGAIN`
 for a writable socket (notably a resolver's first UDP query). Actual
 backpressure still returns `EAGAIN` and uses the readiness worker for retries.
+Streams retain their readiness-gated poll/retry path.
 
 Boot, restore, interrupt-disabled and pump-control paths retain the immediate
 typed operations.
