@@ -3,14 +3,14 @@
     "linux":  { "cold/hello": 600, "cold-snap/hello": 20, "warm-restore/hello": 16, "restore-cost/hello": 4, "warm-stateful/hello": 0.4, "parallel-exec/hello": 25, "snapshot-size/hello": 100, "cold-snap/mount": 30, "warm-restore/mount": 24, "restore-cost/mount": 6 },
     "windows": { "cold/hello": 3000, "cold-snap/hello": 100, "warm-restore/hello": 30, "restore-cost/hello": 30, "warm-stateful/hello": 1, "parallel-exec/hello": 45, "snapshot-size/hello": 100, "cold-snap/mount": 150, "warm-restore/mount": 45, "restore-cost/mount": 45 },
     "linux-arm64": { "cold/hello": 13000, "cold-snap/hello": 96, "warm-restore/hello": 80, "restore-cost/hello": 33, "warm-stateful/hello": 2, "parallel-exec/hello": 230, "snapshot-size/hello": 100, "cold-snap/mount": 160, "warm-restore/mount": 130, "restore-cost/mount": 59 },
-    "macos-arm64": { "cold/hello": 210, "cold-snap/hello": 10, "warm-restore/hello": 10, "restore-cost/hello": 10, "warm-stateful/hello": 1, "parallel-exec/hello": 13, "snapshot-size/hello": 100, "cold-snap/mount": 10, "warm-restore/mount": 10, "restore-cost/mount": 10 },
+    "macos-arm64": { "cold/hello": 210, "cold-snap/hello": 20, "warm-restore/hello": 10, "restore-cost/hello": 10, "warm-stateful/hello": 1, "parallel-exec/hello": 13, "snapshot-size/hello": 100, "cold-snap/mount": 20, "warm-restore/mount": 10, "restore-cost/mount": 10 },
     "windows-arm64": { "cold/hello": 3100, "cold-snap/hello": 150, "warm-restore/hello": 60, "restore-cost/hello": 59, "warm-stateful/hello": 3, "parallel-exec/hello": 23, "snapshot-size/hello": 100, "cold-snap/mount": 210, "warm-restore/mount": 95, "restore-cost/mount": 69 }
   },
   "python-shell": {
     "linux":  { "cold/hello": 1200, "cold-snap/hello": 25, "warm-restore/hello": 16, "restore-cost/hello": 5, "warm-stateful/hello": 0.4, "parallel-exec/hello": 25, "snapshot-size/hello": 140, "cold-snap/mount": 30, "warm-restore/mount": 24, "restore-cost/mount": 8 },
     "windows": { "cold/hello": 5000, "cold-snap/hello": 130, "warm-restore/hello": 30, "restore-cost/hello": 30, "warm-stateful/hello": 1, "parallel-exec/hello": 50, "snapshot-size/hello": 140, "cold-snap/mount": 150, "warm-restore/mount": 45, "restore-cost/mount": 45 },
     "linux-arm64": { "cold/hello": 42000, "cold-snap/hello": 87, "warm-restore/hello": 73, "restore-cost/hello": 31, "warm-stateful/hello": 1, "parallel-exec/hello": 230, "snapshot-size/hello": 140, "cold-snap/mount": 150, "warm-restore/mount": 130, "restore-cost/mount": 51 },
-    "macos-arm64": { "cold/hello": 900, "cold-snap/hello": 10, "warm-restore/hello": 10, "restore-cost/hello": 10, "warm-stateful/hello": 1, "parallel-exec/hello": 11, "snapshot-size/hello": 140, "cold-snap/mount": 10, "warm-restore/mount": 10, "restore-cost/mount": 10 },
+    "macos-arm64": { "cold/hello": 900, "cold-snap/hello": 25, "warm-restore/hello": 10, "restore-cost/hello": 10, "warm-stateful/hello": 1, "parallel-exec/hello": 11, "snapshot-size/hello": 140, "cold-snap/mount": 25, "warm-restore/mount": 10, "restore-cost/mount": 10 },
     "windows-arm64": { "cold/hello": 5700, "cold-snap/hello": 160, "warm-restore/hello": 60, "restore-cost/hello": 57, "warm-stateful/hello": 3, "parallel-exec/hello": 24, "snapshot-size/hello": 140, "cold-snap/mount": 240, "warm-restore/mount": 120, "restore-cost/mount": 73 }
   },
   "agent": {

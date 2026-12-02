@@ -35,7 +35,11 @@ jobs:
     # ci.yml's rootfs job and test job, one after the other, instrumented
     timeout-minutes: 120
     steps:
+      # With the submodules: tests/postcard.rs compiles a C fixture against
+      # kernel/unikraft's headers, as ci.yml's test job does.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
