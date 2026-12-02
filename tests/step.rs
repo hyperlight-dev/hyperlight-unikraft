@@ -624,6 +624,31 @@ fn python_checkpoint_resumes_mid_call() {
     assert!(restored.drain_output().contains("again"));
 }
 
+/// Capture preserves the source queues; each restore reconstructs private
+/// cursors, including after wraparound and before multi-buffer requests.
+#[test]
+fn python_snapshot_preserves_source_and_restored_transport() {
+    let mut sandbox = boot_python();
+    for generation in 0..3 {
+        for _ in 0..40 {
+            sandbox.run("pass").expect("advance live queue cursors");
+        }
+        let snapshot = sandbox.snapshot().expect("snapshot");
+        sandbox.run("print('source')").expect("run after capture");
+        assert_eq!(sandbox.drain_output(), "source\n");
+
+        let mut restored = SandboxBuilder::from_snapshot(snapshot)
+            .boot()
+            .expect("restore");
+        let script = format!("print('restored {generation}')\n#{}", "x".repeat(48 * 1024));
+        restored
+            .run(script)
+            .expect("multi-buffer call after restore");
+        assert_eq!(restored.drain_output(), format!("restored {generation}\n"));
+        sandbox = restored;
+    }
+}
+
 /// The same, through the on-disk layout: what a checkpoint/restore across
 /// two host processes does.
 #[test]
