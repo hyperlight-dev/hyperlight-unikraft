@@ -22,7 +22,7 @@ classifiers = [
 ]
 # The session builds on the SDK's UnixLocal session and its underscored hooks, so each SDK minor release is tested
 # before the range takes it in
-dependencies = ["openai-agents>=0.24.0,<0.25", "pydantic>=2.12,<3", "typing-extensions>=4.12"]
+dependencies = ["openai-agents>=0.24.0,<0.26", "pydantic>=2.12,<3", "typing-extensions>=4.12"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=1", "ruff>=0.17,<0.18"]
