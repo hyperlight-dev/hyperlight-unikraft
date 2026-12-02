@@ -118,7 +118,9 @@ impl AsyncSocket {
         // cached readiness after checking the actual OS state for this interest.
         // Check the setup handle, as guest poll does, not its Winsock duplicate.
         fn check(socket: &impl AsFd, events: PollFlags) -> std::io::Result<()> {
-            let mut fds = [PollFd::new(socket, events)];
+            // WSAPoll needs the write interest to report a failed connect,
+            // including when Tokio first wakes the read side for that error.
+            let mut fds = [PollFd::new(socket, PollFlags::IN | PollFlags::OUT)];
             rustix::event::poll(
                 &mut fds,
                 Some(&Timespec {
@@ -127,7 +129,10 @@ impl AsyncSocket {
                 }),
             )
             .map_err(std::io::Error::from)?;
-            if fds[0].revents().is_empty() {
+            if !fds[0]
+                .revents()
+                .intersects(events | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+            {
                 Err(std::io::ErrorKind::WouldBlock.into())
             } else {
                 Ok(())
@@ -3934,10 +3939,14 @@ mod tests {
         match net.connect(fd, addr) {
             Err(errno::EINPROGRESS) => {
                 if net.poll(&[(fd, POLLIN | POLLOUT)], 0).0 == 0 {
-                    tokio::time::timeout(Duration::from_secs(10), wait_network(&net))
-                        .await
-                        .expect("refused connect did not wake the reactor")
-                        .unwrap();
+                    match tokio::time::timeout(Duration::from_secs(10), wait_network(&net)).await {
+                        Ok(result) => result.unwrap(),
+                        Err(error) => panic!(
+                            "refused connect did not wake the reactor: {error}; poll={:?}, SO_ERROR={:?}",
+                            net.poll(&[(fd, POLLIN | POLLOUT)], 0),
+                            net.getsockopt(fd, SOL_SOCKET, SO_ERROR),
+                        ),
+                    }
                 }
                 assert_ne!(net.poll(&[(fd, POLLOUT)], 0).1[0] & POLLOUT, 0);
                 assert_eq!(
