@@ -923,7 +923,10 @@ impl Net {
             return Self::bind_redirected(&mut tbl, fd, addr, redirect);
         }
         net::bind(tbl.get(fd)?, &addr).map_err(from_rustix)?;
-        tbl.entry_mut(fd)?.meta.bound = Some(addr);
+        let socket = tbl.entry_mut(fd)?;
+        socket.meta.bound = Some(addr);
+        socket.registration = None;
+        self.waiter.wake();
         Ok(())
     }
 
@@ -1131,7 +1134,12 @@ impl Net {
         // at port 53 they are DNS questions, checked by name in `send`.  A
         // connect that failed leaves the socket's association as it was.
         if r.is_ok() || r == Err(errno::EINPROGRESS) {
-            tbl.entry_mut(fd)?.meta.peer = Some(addr);
+            let socket = tbl.entry_mut(fd)?;
+            socket.meta.peer = Some(addr);
+            // Winsock address context on a duplicated handle can predate
+            // connect. Recreate the reactor handle after the state change.
+            socket.registration = None;
+            self.waiter.wake();
             // An outbound connection's source address is the host's, not
             // the wildcard the guest bound before it.
             tbl.set_guest(fd, None);
@@ -1160,7 +1168,10 @@ impl Net {
             self.waiter.wake();
             result?;
         }
-        tbl.entry_mut(fd)?.meta.peer = None;
+        let socket = tbl.entry_mut(fd)?;
+        socket.meta.peer = None;
+        socket.registration = None;
+        self.waiter.wake();
         Ok(())
     }
 
@@ -1320,20 +1331,8 @@ impl Net {
 
     fn peer_addr(&self, fd: i32) -> Res<SocketAddr> {
         let tbl = self.table();
-        match tbl
-            .sockets
-            .get(&fd)
-            .and_then(|s| s.registration.as_ref())
-            .map(|s| &s.io)
-        {
-            Some(AsyncSocketIo::Stream(io)) => {
-                return io.peer_addr().map_err(|e| errno::from_io(&e));
-            }
-            Some(AsyncSocketIo::Datagram(io)) => {
-                return io.peer_addr().map_err(|e| errno::from_io(&e));
-            }
-            _ => {}
-        }
+        // Setup operations use this handle; a reactor duplicate may have
+        // older Winsock address context even though it shares the transport.
         net::getpeername(tbl.get(fd)?)
             .map_err(from_rustix)?
             .and_then(|a| SocketAddr::try_from(a).ok())
@@ -1346,20 +1345,6 @@ impl Net {
         let tbl = self.table();
         if let Some(g) = tbl.meta(fd)?.guest {
             return Ok(g.addr);
-        }
-        let result = match tbl
-            .sockets
-            .get(&fd)
-            .and_then(|s| s.registration.as_ref())
-            .map(|s| &s.io)
-        {
-            Some(AsyncSocketIo::Stream(io)) => Some(io.local_addr()),
-            Some(AsyncSocketIo::Datagram(io)) => Some(io.local_addr()),
-            Some(AsyncSocketIo::Listener { io, .. }) => Some(io.local_addr()),
-            None => None,
-        };
-        if let Some(result) = result {
-            return result.map_err(|e| errno::from_io(&e));
         }
         let addr = net::getsockname(tbl.get(fd)?).map_err(from_rustix)?;
         SocketAddr::try_from(addr).map_err(|_| errno::EAFNOSUPPORT)
@@ -2755,6 +2740,7 @@ mod tests {
         assert_eq!(net.recvfrom(fd, 0).unwrap(), (Vec::new(), Some(peer_addr)));
         assert_eq!(net.recvfrom(fd, 8), Err(errno::EAGAIN));
         net.connect(fd, peer_addr).unwrap();
+        assert!(!registrations(&net).contains_key(&fd));
         assert_eq!(net.peer_addr(fd).unwrap(), peer_addr);
         assert_eq!(net.send(fd, b""), Ok(0));
         assert_eq!(peer.recv_from(&mut buf).unwrap(), (0, addr));
@@ -2762,6 +2748,7 @@ mod tests {
         assert_eq!(peer.recv_from(&mut buf).unwrap(), (4, addr));
         assert_eq!(&buf, b"same");
         net.disconnect(fd).unwrap();
+        assert!(!registrations(&net).contains_key(&fd));
         assert_eq!(net.peer_addr(fd), Err(errno::ENOTCONN));
         assert_eq!(net.sendto(fd, b"free", peer_addr), Ok(4));
         assert_eq!(
@@ -2866,6 +2853,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(net.recvfrom(second, 3).unwrap().0, b"new");
+    }
+
+    #[tokio::test]
+    async fn binding_replaces_prebind_registration_and_preserves_local_address() {
+        let net = open_net();
+        let fd = tcp(&net);
+        net.table()
+            .entry_mut(fd)
+            .unwrap()
+            .register(tokio::runtime::Handle::current().id())
+            .unwrap();
+        assert!(registrations(&net).contains_key(&fd));
+        net.bind(fd, loopback(0)).unwrap();
+        assert!(!registrations(&net).contains_key(&fd));
+        let bound = net.local_addr(fd).unwrap();
+        assert_ne!(bound.port(), 0);
+        net.listen(fd, 1).unwrap();
+        net.table()
+            .entry_mut(fd)
+            .unwrap()
+            .register(tokio::runtime::Handle::current().id())
+            .unwrap();
+        assert_eq!(net.local_addr(fd).unwrap(), bound);
     }
 
     #[tokio::test]
@@ -3497,7 +3507,10 @@ mod tests {
             }
             assert!(sent < 16 * 1024 * 1024, "failed to fill the send buffer");
         }
-        assert_eq!(net.poll(&[(fd, POLLOUT)], 0).0, 0);
+        // ACKs may free buffer space between EAGAIN and this poll, even
+        // before the peer reads. Either readiness result is legitimate.
+        let (ready, _) = net.poll(&[(fd, POLLOUT)], 0);
+        assert!(ready == 0 || ready == 1);
         let reader = std::thread::spawn(move || {
             peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut data = vec![0; sent];

@@ -366,8 +366,10 @@ use Tokio timers.
 Scheduler timers do not prevent snapshots. Restore discards the old host timer;
 the resumed guest reports its next deadline as before. Poison-on-drop and
 teardown clear timers together with pending calls. Socket readiness now uses
-Tokio TCP/UDP registrations, created lazily and cached until close, restore or
-socket replacement. A listener wait
+Tokio TCP/UDP registrations, created lazily and cached until close, restore,
+bind, connect/disconnect or socket replacement. Address queries use the
+original setup handle, not the reactor duplicate, whose Winsock address
+context can differ. A listener wait
 retains at most one accepted connection (or accept error) for the guest's next
 `accept`; both batched readiness probes and the async wait see it. Dropping a readiness
 wait does not lose that connection. Policy checks, nonblocking socket operations
@@ -434,6 +436,11 @@ readiness and wake the worker; mutations interrupt an outstanding readiness
 wait so new interests are scanned. A generation check closes the zero-result/
 park race. Host cancellation releases wait ownership immediately; dropping the
 old aborted future later cannot release its replacement's ownership.
+
+Sends attempt the nonblocking host operation without requiring cached
+writability first. An unpublished worker scan must not synthesize `EAGAIN`
+for a writable socket (notably a resolver's first UDP query). Actual
+backpressure still returns `EAGAIN` and uses the readiness worker for retries.
 
 Boot, restore, interrupt-disabled and pump-control paths retain the immediate
 typed operations.

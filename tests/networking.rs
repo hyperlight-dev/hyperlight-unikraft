@@ -36,6 +36,42 @@ except OSError as e:
 "#;
 
 #[tokio::test]
+async fn nonblocking_udp_sends_do_not_require_cached_writability() {
+    let peer = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    sandbox
+        .run(format!(
+            r#"
+import socket
+for i in range(8):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    assert s.sendto(b'first', ('127.0.0.1', {port})) == 5
+    s.connect(('127.0.0.1', {port}))
+    assert s.send(b'next') == 4
+    s.close()
+"#
+        ))
+        .await
+        .unwrap();
+    let mut buf = [0; 16];
+    for _ in 0..8 {
+        let (len, _) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"first");
+        let (len, _) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"next");
+    }
+}
+
+#[tokio::test]
 async fn snapshot_does_not_replay_an_unfinished_socket_option() {
     let mut original = SandboxBuilder::from_initrd(require_rootfs("python"))
         .scratch_mb(256)
