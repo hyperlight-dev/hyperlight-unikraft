@@ -11,7 +11,7 @@
 # -arm64 when `just build-rootfs` builds for another platform
 # (HLUK_ROOTFS_PLATFORM), so the base is that platform's image too.
 ARG ROOTFS_SUFFIX=
-FROM mcr.microsoft.com/dotnet/sdk:9.0-alpine@sha256:5c27d494a591387d9613551a2b4f8f54873cfb5469a4d667bfe092a845b0baf0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:9.0-alpine@sha256:7bfcc502abdb2483b9b8d0ada3ac2b77fb888aa1824ffe0bb2ad400bc6a9b339 AS build
 WORKDIR /src
 COPY examples/http-server/kestrel/Program.cs examples/http-server/kestrel/KestrelHyperlight.csproj ./
 RUN dotnet publish -c Release --os linux-musl --self-contained \
