@@ -205,7 +205,11 @@ jobs:
         --test python --test python_shell --test quickjs --test resize
         --test resolv --test snapshot_mounts --test step --test wasmtime
     steps:
+      # With the submodules: tests/postcard.rs compiles a C fixture against
+      # kernel/unikraft's headers, as ci.yml's test job does.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
 
       - uses: ./.github/actions/arm64-host
 
