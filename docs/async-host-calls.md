@@ -369,7 +369,8 @@ teardown clear timers together with pending calls. Socket readiness now uses
 Tokio TCP/UDP registrations, created lazily and cached until close, restore,
 bind, connect/disconnect or socket replacement. Address queries use the
 original setup handle, not the reactor duplicate, whose Winsock address
-context can differ. A listener wait
+context can differ. Readiness rechecks use that same handle so they agree
+with guest probes, including failed connects. A listener wait
 retains at most one accepted connection (or accept error) for the guest's next
 `accept`; both batched readiness probes and the async wait see it. Dropping a readiness
 wait does not lose that connection. Policy checks, nonblocking socket operations

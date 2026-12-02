@@ -103,7 +103,12 @@ impl AsyncSocket {
         }
     }
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>, events: PollFlags) -> Poll<std::io::Result<()>> {
+    fn poll_ready(
+        &mut self,
+        socket: &OwnedFd,
+        cx: &mut Context<'_>,
+        events: PollFlags,
+    ) -> Poll<std::io::Result<()>> {
         let interest = if events == PollFlags::IN {
             tokio::io::Interest::READABLE
         } else {
@@ -111,6 +116,7 @@ impl AsyncSocket {
         };
         // Guest syscalls can drain readiness outside Tokio. Only clear its
         // cached readiness after checking the actual OS state for this interest.
+        // Check the setup handle, as guest poll does, not its Winsock duplicate.
         fn check(socket: &impl AsFd, events: PollFlags) -> std::io::Result<()> {
             let mut fds = [PollFd::new(socket, events)];
             rustix::event::poll(
@@ -135,7 +141,7 @@ impl AsyncSocket {
                     } else {
                         ready!(io.poll_write_ready(cx))?;
                     }
-                    io.try_io(interest, || check(io, events))
+                    io.try_io(interest, || check(socket, events))
                 }
                 AsyncSocketIo::Datagram(io) => {
                     if events == PollFlags::IN {
@@ -143,7 +149,7 @@ impl AsyncSocket {
                     } else {
                         ready!(io.poll_send_ready(cx))?;
                     }
-                    io.try_io(interest, || check(io, events))
+                    io.try_io(interest, || check(socket, events))
                 }
                 AsyncSocketIo::Listener { io, accepted } => {
                     if events != PollFlags::IN {
@@ -1612,9 +1618,14 @@ impl Net {
         // Every poll is non-blocking; registrations cannot outlive or race
         // replacement of their owning entry while the table is locked.
         for socket in sockets {
+            socket.register(runtime)?;
+            let registration = socket
+                .registration
+                .as_mut()
+                .expect("socket registered above");
             for events in [PollFlags::IN, PollFlags::OUT] {
                 if socket.interests.contains(events)
-                    && let Poll::Ready(result) = socket.register(runtime)?.poll_ready(cx, events)
+                    && let Poll::Ready(result) = registration.poll_ready(&socket.handle, cx, events)
                 {
                     socket.interests.remove(events);
                     return Poll::Ready(result);
@@ -3905,6 +3916,33 @@ mod tests {
         assert_eq!(connect_blocking(&net, c, addr), Err(errno::ECONNREFUSED));
         // The fd survives a failed connect so the guest can close it.
         net.close(c).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_connection_wakes_async_wait_with_original_socket_error() {
+        let net = open_net();
+        let closed = tcp(&net);
+        net.bind(closed, loopback(0)).unwrap();
+        let addr = net.local_addr(closed).unwrap();
+        #[cfg(target_vendor = "apple")]
+        net.close(closed).unwrap();
+        let fd = tcp(&net);
+        match net.connect(fd, addr) {
+            Err(errno::EINPROGRESS) => {
+                if net.poll(&[(fd, POLLOUT)], 0).0 == 0 {
+                    tokio::time::timeout(Duration::from_secs(10), wait_network(&net))
+                        .await
+                        .expect("refused connect did not wake the reactor")
+                        .unwrap();
+                }
+                assert_ne!(net.poll(&[(fd, POLLOUT)], 0).1[0] & POLLOUT, 0);
+                assert_eq!(
+                    net.getsockopt(fd, SOL_SOCKET, SO_ERROR),
+                    Ok(errno::ECONNREFUSED)
+                );
+            }
+            result => assert_eq!(result, Err(errno::ECONNREFUSED)),
+        }
     }
 
     #[test]
