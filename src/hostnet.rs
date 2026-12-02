@@ -3924,12 +3924,16 @@ mod tests {
         let closed = tcp(&net);
         net.bind(closed, loopback(0)).unwrap();
         let addr = net.local_addr(closed).unwrap();
-        #[cfg(target_vendor = "apple")]
         net.close(closed).unwrap();
         let fd = tcp(&net);
+        net.poll(&[(fd, POLLIN | POLLOUT)], 0);
+        let waker = futures::task::noop_waker();
+        if let Poll::Ready(result) = net.poll_ready(&mut Context::from_waker(&waker)) {
+            result.unwrap();
+        }
         match net.connect(fd, addr) {
             Err(errno::EINPROGRESS) => {
-                if net.poll(&[(fd, POLLOUT)], 0).0 == 0 {
+                if net.poll(&[(fd, POLLIN | POLLOUT)], 0).0 == 0 {
                     tokio::time::timeout(Duration::from_secs(10), wait_network(&net))
                         .await
                         .expect("refused connect did not wake the reactor")

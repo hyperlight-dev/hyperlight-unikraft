@@ -1630,7 +1630,7 @@ conformance runtime *modules:
         inline=$(printf "MODULE='%s'\n%s" "$mod" "$(cat '{{conformance_dir}}/{{runtime}}/run_tests.py')")
 
         output=$(limited "$hluk" snapshot run "$snap_dir" \
-            --net --port all --exec "$inline" 2>/dev/null || echo "RESULT $mod status=CRASH tests=0 fail=0 error=0 skip=0 time=0")
+            --net --port all --exec "$inline" 2>&1 || echo "RESULT $mod status=CRASH tests=0 fail=0 error=0 skip=0 time=0")
 
         # Extract the RESULT line
         result_line=$(echo "$output" | grep "^RESULT " | tail -1)
@@ -1642,6 +1642,9 @@ conformance runtime *modules:
         echo "$result_line"
 
         status=$(echo "$result_line" | sed -n 's/.*status=\([A-Za-z]*\).*/\1/p')
+        case "$status" in
+            FAIL|ERROR|CRASH) printf '%s\n' "$output" | grep -v '^RESULT ' || true ;;
+        esac
         case "$status" in
             PASS)  ((pass++))  || true ;;
             FAIL)  ((fail++))  || true ;;
@@ -1725,7 +1728,7 @@ conformance runtime *modules:
         $psi.RedirectStandardError = $true
         $p = [System.Diagnostics.Process]::Start($psi)
         $stdout = $p.StandardOutput.ReadToEndAsync()
-        $null = $p.StandardError.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
         if ($p.WaitForExit(60000)) {
             $p.WaitForExit()  # flush async readers
             if ($p.ExitCode -eq 0) {
@@ -1737,6 +1740,10 @@ conformance runtime *modules:
             $p.WaitForExit()
         }
         Write-Output $line
+        if ($line -match 'status=(FAIL|ERROR|CRASH)') {
+            $stdout.Result -split "`n" | Where-Object { $_ -notlike 'RESULT *' } | Write-Output
+            Write-Output $stderr.Result
+        }
         switch -Regex ($line) {
             'status=PASS'  { $pass++ }
             'status=FAIL'  { $fail++ }
