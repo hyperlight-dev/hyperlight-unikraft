@@ -476,6 +476,8 @@ assert not errors, errors
         )
         .unwrap();
     let (mut peer, _) = listener.accept().unwrap();
+    // Windows accepts inherit the listener's nonblocking mode.
+    peer.set_nonblocking(false).unwrap();
     let reader = std::thread::spawn(move || {
         // If a send blocks the vCPU/executor, release_reader cannot complete.
         // The deadline drops the peer so even that regression fails boundedly.
