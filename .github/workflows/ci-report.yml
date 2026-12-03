@@ -110,9 +110,15 @@ jobs:
           # lost contact leaves none).  No backticks, so that the log cannot
           # close the code block.
           excerpt() {
-            local text
-            # gh api prints an error's JSON body on stdout: none of that
-            text=$(gh api "repos/$GH_REPO/actions/jobs/$1/logs" 2>/dev/null) || text=
+            local text why
+            # gh api prints an error's JSON body on stdout: none of that in the
+            # report.  Why, to this run's log: no report has had a log yet,
+            # only annotations.  On stderr, as stdout is the excerpt.
+            if ! text=$(gh api "repos/$GH_REPO/actions/jobs/$1/logs" 2>"$RUNNER_TEMP/log-error"); then
+              why=$(head -c 300 "$RUNNER_TEMP/log-error" | tr '\n' ' ')
+              echo "::warning::No log of job $1: ${why:-${text:0:300}}" >&2
+              text=
+            fi
             text=$(sed -E -e 's/^[0-9]{4}-[0-9-]+T[0-9:.]+Z //' -e 's/\x1b\[[0-9;]*m//g' <<< "$text" |
                      awk '{ lines[NR] = $0 } /##\[error\]/ && !first { first = NR }
                           END { last = first ? first + 2 : NR; if (last > NR) last = NR
