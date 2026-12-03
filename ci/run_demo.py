@@ -256,7 +256,9 @@ def demo_agent_fw_local():
     out = run(
         ["run", "--initrd", str(initrd("agent-fw-local")), "--scratch-mb", "1536",
          str(ROOT / "examples" / "agent-framework" / "local.py")],
-        timeout=1200,
+        # The nested-virt linux-arm64 runner takes 16 to 19 minutes on a good
+        # night (#285): twice that, and still inside the job's 90 minutes.
+        timeout=2400,
     )
     expect(out, "Agent:", "agent-fw-local")
 
