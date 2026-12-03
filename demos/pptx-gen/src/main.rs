@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
     }
 
     info!("executing in the micro-VM...");
-    execute_in_sandbox(&program, &args.rootfs, args.scratch_mb, &out_dir)?;
+    execute_in_sandbox(&program, &args.rootfs, args.scratch_mb, &out_dir).await?;
 
     let written = out_dir.join(&out_name);
     let size = std::fs::metadata(&written)
@@ -205,7 +205,7 @@ async fn generate_python_code(prompt: &str, model: &str) -> Result<String> {
     Ok(code)
 }
 
-fn execute_in_sandbox(
+async fn execute_in_sandbox(
     program: &str,
     rootfs: &PathBuf,
     scratch_mb: usize,
@@ -219,6 +219,9 @@ fn execute_in_sandbox(
         .mount(Mount::rw(out_dir, "/out"))
         .boot()
         .map_err(|e| anyhow!("boot sandbox: {e}"))?;
-    sandbox.run(Exec::Code(program.to_string())).map_err(|e| anyhow!("guest run: {e}"))?;
+    sandbox
+        .run(Exec::Code(program.to_string()))
+        .await
+        .map_err(|e| anyhow!("guest run: {e}"))?;
     Ok(())
 }
