@@ -5,9 +5,11 @@ name: CI report
 # main.  A failed run is re-run once, its failed jobs only; a job that fails
 # again gets an issue, one per job (labelled ci/nightly for the nightly run,
 # ci/main for the others), which each later run it fails in comments on
-# while it is open.  A job that reaches its timeout fails; one cancelled by
-# hand, or by a newer run, does not.  A run that does not start (GitHub
-# refused the workflow file) gets an issue at once.  Of a push's runs, the
+# while it is open.  A run with more than five such jobs gets one issue
+# listing them instead: that many at once have one cause, most often a
+# commit that does not build.  A job that reaches its timeout fails; one
+# cancelled by hand, or by a newer run, does not.  A run that does not start
+# (GitHub refused the workflow file) gets an issue at once.  Of a push's runs, the
 # newest of each workflow alone is re-run, and an older one reported once it
 # failed again.  This runs when such a run completes and every two hours as
 # well: GitHub starts no workflow for most of what GITHUB_TOKEN does, so the
@@ -66,6 +68,21 @@ jobs:
             done
             return 1
           }
+          # Whether the run's attempt with the report $2 was reported, in whole
+          # or in part: in one issue for its jobs $3, or in one of theirs (a
+          # run reported job by job stays so).  $1 starts the titles.  As
+          # reported returns, and 3 for job by job: some jobs may be left.
+          run_reported() {
+            local name
+            reported "$1: many jobs fail" "$2"
+            case $? in 0) return 0 ;; 2) return 2 ;; esac
+            while IFS=$'\t' read -r _ name _; do
+              [ -n "$name" ] || continue
+              reported "$1: $name fails" "$2"
+              case $? in 0) return 3 ;; 2) return 2 ;; esac
+            done <<< "$3"
+            return 1
+          }
           # One report of one run's attempt: an issue titled $1, labelled
           # $label, or a comment on the open one, unless an issue, open or
           # closed, has it already.  $issues lists those labelled $label, once
@@ -114,7 +131,8 @@ jobs:
           # already.  An older one is reported only once it failed again.
           sweep() {
             local file=$1 event=$2 what=$3 prefix=$4 files=$6 runs run attempt sha conclusion url
-            local newest total jobs failed by_hand gate unknown job job_conclusion name job_url runner notes marker seen now body
+            local newest total jobs failed by_hand gate unknown job job_conclusion name job_url step runner notes marker seen now body
+            local count list each
             label=$5
             if ! issues=$(gh issue list --state all --label "$label" --limit 500 --json number,title,state); then
               echo "::warning::Could not list the issues labelled $label"
@@ -162,7 +180,9 @@ jobs:
               fi
               if ! jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
                             -q '.jobs[] | select(.conclusion | IN("failure", "timed_out", "cancelled"))
-                                | [.id, .conclusion, .name, .html_url, (.runner_name // "")] | @tsv'); then
+                                | [.id, .conclusion, .name, .html_url,
+                                   ([.steps[]? | select(.conclusion | IN("failure", "cancelled")) | .name] | first // "no step"),
+                                   (.runner_name // "")] | @tsv'); then
                 echo "::warning::Could not list the jobs of $url, attempt $attempt"
                 status=1
                 continue
@@ -175,14 +195,14 @@ jobs:
               # left alone, failed jobs and all: a re-run would start the
               # cancelled ones too.
               failed="" by_hand="" gate="" unknown=""
-              while IFS=$'\t' read -r job job_conclusion name job_url runner; do
+              while IFS=$'\t' read -r job job_conclusion name job_url step runner; do
                 [ -n "$job" ] || continue
                 # The caller job's name, arm64.yml's one job, adds nothing
                 name=${name#arm64 / }
                 # CI's gate fails with the jobs it waits for, reported already,
                 # or alone, with one cancelled while it waited for a runner
                 if [ "$name" = ci-passed ]; then
-                  gate="$job"$'\t'"$name"$'\t'"$job_url"$'\n'
+                  gate="$job"$'\t'"$name"$'\t'"$job_url"$'\t'"$step"$'\n'
                   continue
                 fi
                 if [ "$job_conclusion" = cancelled ]; then
@@ -201,7 +221,7 @@ jobs:
                     continue
                   fi
                 fi
-                failed+="$job"$'\t'"$name"$'\t'"$job_url"$'\n'
+                failed+="$job"$'\t'"$name"$'\t'"$job_url"$'\t'"$step"$'\n'
               done <<< "$jobs"
               [ -z "$unknown" ] || continue
               # The gate alone, in a run that failed rather than was cancelled
@@ -213,16 +233,14 @@ jobs:
                 continue
               fi
               marker="<!-- ci-report run=$run attempt=$attempt -->"
+              count=$(grep -c . <<< "$failed")
               if [ "$attempt" = 1 ]; then
                 # Reported, in part, by an earlier pass, which could not re-run
                 # it: not re-run now, which would report its failures twice,
                 # but on to the reports, for the jobs not reported yet
                 seen=
-                while IFS=$'\t' read -r _ name _; do
-                  [ -n "$name" ] || continue
-                  reported "$prefix: $name fails" "$marker"
-                  case $? in 0) seen=reported; break ;; 2) seen=unknown; break ;; esac
-                done <<< "$failed"
+                run_reported "$prefix" "$marker" "$failed"
+                case $? in 0 | 3) seen=reported ;; 2) seen=unknown ;; esac
                 if [ "$seen" = unknown ]; then
                   echo "::warning::Could not tell whether $url was reported"
                   status=1
@@ -261,7 +279,34 @@ jobs:
                 echo "::warning::Could not re-run $url: reporting it"
                 status=1
               fi
-              while IFS=$'\t' read -r job name job_url; do
+              # So many at once have one cause, most often a commit that does
+              # not build: one issue for the run, with each job's failed step,
+              # which tells the causes apart, and the first job's log
+              # A run reported job by job in part goes on that way, below, for
+              # the jobs left.
+              each=
+              if [ "$count" -gt "$many" ]; then
+                run_reported "$prefix" "$marker" "$failed"
+                case $? in
+                  0) continue ;;
+                  2) echo "::warning::Could not tell whether $url was reported"; status=1; continue ;;
+                  3) each=1 ;;
+                esac
+              fi
+              if [ "$count" -gt "$many" ] && [ -z "$each" ]; then
+                list=$(while IFS=$'\t' read -r job name job_url step; do
+                         [ -z "$job" ] || printf -- '- [%s](%s): %s\n' "$name" "$job_url" "$step"
+                       done <<< "$failed")
+                IFS=$'\t' read -r job name _ <<< "$failed"
+                # shellcheck disable=SC2016 # the backticks are the code block's
+                body=$(printf '%s jobs failed in %s%s.\n\n- Run: %s (attempt %s)\n- Commit: %s\n\nThe jobs, each with its failed step:\n\n%s\n\nThe log of %s:\n\n```text\n%s\n```\n' \
+                         "$count" "$what" "$([ "$attempt" = 1 ] || echo ', again on a re-run')" \
+                         "$url" "$attempt" "$sha" "$list" "$name" "$(excerpt "$job")")
+                report "$prefix: many jobs fail" "$marker" "$body" ||
+                  { echo "::warning::Could not report $url"; status=1; }
+                continue
+              fi
+              while IFS=$'\t' read -r job name job_url _; do
                 [ -n "$job" ] || continue
                 # Before the log is fetched: most passes find every report made
                 reported "$prefix: $name fails" "$marker"
@@ -287,6 +332,8 @@ jobs:
           # re-run, can end days after it started.  A time, so safe in jq's
           # program, as gh api takes no --arg.
           since=$(date -u -d '2 days ago' +%FT%TZ)
+          # The most failed jobs of one run that get an issue each
+          many=5
           sweep arm64.yml schedule "the nightly arm64 run" "arm64 nightly" ci/nightly "arm64.yml, arm64-jobs.yml"
           sweep ci.yml push "the CI run of a push to main" "CI on main" ci/main ci.yml
           sweep arm64.yml push "the arm64 run of a push to main" "arm64 on main" ci/main "arm64.yml, arm64-jobs.yml"

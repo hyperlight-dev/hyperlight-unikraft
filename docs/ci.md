@@ -58,6 +58,7 @@ Locally, on Linux or macOS: `just fuzz <target>` fuzzes a target until it fails 
 
 1. It re-runs the failed jobs once.
 2. Each job that fails again gets an issue with the job's link, the commit and the end of its log. Each later run it fails in comments on that issue while the issue is open.
+3. A run with more than five such jobs gets one issue instead, `<prefix>: many jobs fail`, listing each job with its failed step: that many at once have one cause, most often a commit that does not build.
 
 | Run | Issue title | Label |
 |---|---|---|
