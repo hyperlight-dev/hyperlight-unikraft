@@ -1148,6 +1148,8 @@ impl Execution {
     /// Return guest poll flags immediately or queue a readiness-only reply future.
     ///
     /// Observes stream state without consuming input or committing output.
+    /// Queued readiness is resource-bound: restored guest callbacks must rearm
+    /// their watches rather than replay a captured readiness observation.
     fn stdio_poll(&self, stream: u64) -> hyperlight_host::Result<Vec<u8>> {
         let Some(pipe) = self.pipes.get(stream as usize).cloned() else {
             return Ok(Self::stdio_error(errno::EINVAL));
@@ -1188,7 +1190,12 @@ impl Execution {
         if let Some(reply) = reply.as_mut().now_or_never() {
             return Ok(reply);
         }
-        match self.inbox.lock().unwrap().submit_reply(reply) {
+        match self
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_resource_reply(reply.map(Ok))
+        {
             Ok(id) => {
                 let mut reply = vec![2];
                 reply.extend_from_slice(&id.to_le_bytes());
@@ -1781,6 +1788,8 @@ mod tests {
                     .unwrap(),
                 async_calls::Wake::Calls
             );
+            // A readiness observation may be delivered live, but must not be checkpointed.
+            assert_eq!(calls.snapshot_batch(), async_calls::empty_batch());
             assert_eq!(
                 &calls.take_batch()[20..],
                 &[0, if stream == 0 { 1 } else { 4 }, 0, 0, 0]
@@ -1793,6 +1802,102 @@ mod tests {
                     PIPE_CAPACITY - IO_CHUNK
                 }
             );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader C fixtures"]
+    async fn completed_stdio_readiness_does_not_break_live_or_parked_snapshots() {
+        use crate::command::Stdio;
+        use futures::io::AsyncReadExt;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader");
+        for parked in [false, true] {
+            let sandbox = crate::SandboxBuilder::from_initrd(root.join("c-rootfs.cpio"))
+                .mount(crate::Mount::ro(root.join("bins/c"), "/mnt/bin"))
+                .scratch_mb(128)
+                .echo_output(false)
+                .boot_commands()
+                .unwrap();
+            let mut child = sandbox
+                .command("/mnt/bin/command")
+                .arg("stdio-backpressure")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .await
+                .unwrap();
+            let id = child.execution_id();
+            let mut stderr = child.stderr.take().unwrap();
+            let mut marker = [0; 8];
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                futures::future::select(
+                    Box::pin(stderr.read_exact(&mut marker)),
+                    Box::pin(child.wait()),
+                ),
+            )
+            .await
+            .unwrap()
+            {
+                futures::future::Either::Left((read, _)) => read.unwrap(),
+                futures::future::Either::Right((status, _)) => {
+                    panic!("command exited before blocking on stdout: {status:?}");
+                }
+            }
+            assert_eq!(&marker, b"blocked\n");
+
+            // Free one chunk, then complete the readiness future while VM access is blocked.
+            let mut drained = vec![0; IO_CHUNK];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut drained)
+                .await
+                .unwrap();
+            assert!(drained.iter().all(|byte| *byte == b'x'));
+            {
+                let _vm = sandbox.0.sandbox.lock().unwrap();
+                assert!(child.wait().now_or_never().is_none());
+            }
+            let execution = sandbox.0.executions.get(id.0).unwrap();
+            assert_eq!(
+                poll_fn(|cx| execution.calls.lock().unwrap().poll_batch(cx))
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+                async_calls::Wake::Calls
+            );
+            let child = if parked {
+                child.park();
+                None
+            } else {
+                Some(child)
+            };
+
+            // Capture before the reply can enter the guest's callback-based waiter.
+            let snapshot = sandbox.snapshot().await.unwrap();
+            let fork = crate::SandboxBuilder::from_command_snapshot(&snapshot)
+                .echo_output(false)
+                .boot_commands()
+                .unwrap();
+            let original = match child {
+                Some(child) => child,
+                None => sandbox.children()[id].restore().await.unwrap(),
+            };
+            let copy = fork.children()[id].restore().await.unwrap();
+            for (child, retained) in [(original, PIPE_CAPACITY - IO_CHUNK), (copy, 0)] {
+                let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(output.status.success());
+                // The restored watch must discover writable stdout and finish the final write.
+                let mut expected = vec![b'x'; retained];
+                expected.push(b'!');
+                assert_eq!(output.stdout, expected);
+            }
         }
     }
 
