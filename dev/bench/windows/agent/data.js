@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796365957286,
+  "lastUpdate": 1796412579177,
   "repoUrl": "https://github.com/hyperlight-dev/hyperlight-unikraft",
   "entries": {
     "agent benchmarks": [
@@ -17691,6 +17691,190 @@ window.BENCHMARK_DATA = {
           {
             "name": "snapshot-size/stdlib",
             "value": 839.1,
+            "unit": "MiB"
+          },
+          {
+            "name": "rss/compute",
+            "value": 35,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/hello",
+            "value": 33,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/mount",
+            "value": 37,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/stdlib",
+            "value": 42,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "enilsen16@live.com",
+            "name": "Erik Nilsen",
+            "username": "enilsen16"
+          },
+          "committer": {
+            "email": "danilochiarlone@gmail.com",
+            "name": "danbugs",
+            "username": "danbugs"
+          },
+          "distinct": true,
+          "id": "fe6b0ab2d617738165eaa820068e17cfa6c82ed7",
+          "message": "console: echo the guest's bytes as they are\n\nThe write host functions decoded the guest's bytes as UTF-8 before\nechoing them to the host's stdout and stderr, so every byte that is not\nUTF-8 came out as U+FFFD, and binary output (`gzip -c`, `tar c`, an\nimage) could not get through `hluk run` (#293).\n\nThe echo now writes the bytes as the guest wrote them, before they are\ndecoded. A chunk that is UTF-8 on its own still goes through\n`print!`/`eprint!`, so a test harness keeps capturing it; only a chunk\nthat is not is written to the handle directly. The same bytes reach the\nfd either way.\n\nA Windows console takes only UTF-8: Rust's stdout and stderr refuse\nother bytes there. Where a stream is a Windows console, its echo is the\ndecoded text, with U+FFFD for bytes that are not UTF-8 and for a\ncharacter left cut short at the end. Pipes and files on Windows, and\nevery stream elsewhere, get the guest's bytes.\n\nDecoding is kept for the captured output, so `take_output`,\n`drain_output` and `take_stderr` still return text, and the library API\ndoes not change. A failed write still panics, as `print!` does, so\n`hluk run | head -1` still ends when its reader does. The echo, decode\nand capture of a write live together in `Console::write`.\n\nSigned-off-by: Erik Nilsen <enilsen16@live.com>",
+          "timestamp": "2026-12-04T18:38:44Z",
+          "tree_id": "c48b0904c709f5d564916e8c93afba9b0f6b8607",
+          "url": "https://github.com/hyperlight-dev/hyperlight-unikraft/commit/fe6b0ab2d617738165eaa820068e17cfa6c82ed7"
+        },
+        "date": 1796412575424,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cold/compute",
+            "value": 11856.218,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/hello",
+            "value": 11797.916,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/mount",
+            "value": 11736.336,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/stdlib",
+            "value": 11726.26,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/compute",
+            "value": 222.427,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/hello",
+            "value": 200.93,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/mount",
+            "value": 223.801,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/stdlib",
+            "value": 299.267,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/compute",
+            "value": 66.103,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/hello",
+            "value": 56.47,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/mount",
+            "value": 63.374,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/stdlib",
+            "value": 83.016,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/compute",
+            "value": 42.561,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/hello",
+            "value": 42.604,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/mount",
+            "value": 45.157,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/stdlib",
+            "value": 42.815,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/compute",
+            "value": 2.531,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/hello",
+            "value": 0.676,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/mount",
+            "value": 3.557,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/stdlib",
+            "value": 9.659,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/compute",
+            "value": 80.583,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/hello",
+            "value": 65.869,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/mount",
+            "value": 76.397,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/stdlib",
+            "value": 98.587,
+            "unit": "ms"
+          },
+          {
+            "name": "snapshot-size/compute",
+            "value": 839,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/hello",
+            "value": 839,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/mount",
+            "value": 839,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/stdlib",
+            "value": 839,
             "unit": "MiB"
           },
           {
