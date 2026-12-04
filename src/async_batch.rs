@@ -290,6 +290,10 @@ pub(crate) fn submit(
                 .submit_reply(async move { reply })
                 .map_err(anyhow::Error::msg)?
         };
+        #[cfg(feature = "command")]
+        if network {
+            inbox.lock().unwrap().mark_resource_bound(id);
+        }
         ids.extend_from_slice(&id.to_le_bytes());
         ids.extend_from_slice(&0i32.to_le_bytes());
     }

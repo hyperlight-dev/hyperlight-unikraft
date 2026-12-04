@@ -250,12 +250,11 @@ impl Request {
                     .map_err(anyhow::Error::msg)
             }
             Self::Write(stream, bytes) => {
-                let output = console
-                    .pending
+                let mut inbox = inbox.lock().unwrap();
+                let output = inbox
+                    .console_output
                     .write(console, stream, bytes, profile.clone());
                 inbox
-                    .lock()
-                    .unwrap()
                     .submit_tracked_reply(
                         async move {
                             let count = output
@@ -311,6 +310,53 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn console_writes_are_driven_only_by_their_own_inbox() {
+        for cancel in [false, true] {
+            let console = Arc::new(Console::new(1024, false, false));
+            let mut first = async_calls::PendingCalls::default();
+            let mut second = async_calls::PendingCalls::default();
+            first.inbox.lock().unwrap().negotiated = true;
+            second.inbox.lock().unwrap().negotiated = true;
+            for bytes in [b"first".to_vec(), b"-last".to_vec()] {
+                Request::Write(Stream::Out, bytes)
+                    .submit(&console, &first.inbox, &Profile::new())
+                    .unwrap();
+            }
+            Request::Write(Stream::Err, b"second".to_vec())
+                .submit(&console, &second.inbox, &Profile::new())
+                .unwrap();
+            futures::future::poll_fn(|cx| second.poll_batch(cx))
+                .await
+                .unwrap();
+            second.delivered();
+            assert_eq!(console.output.lock().unwrap().text, "second");
+            if cancel {
+                first.clear();
+            } else {
+                futures::future::poll_fn(|cx| first.poll_batch(cx))
+                    .await
+                    .unwrap();
+                first.delivered();
+            }
+            Request::Write(Stream::Err, b"-done".to_vec())
+                .submit(&console, &second.inbox, &Profile::new())
+                .unwrap();
+            futures::future::poll_fn(|cx| second.poll_batch(cx))
+                .await
+                .unwrap();
+            second.delivered();
+            assert_eq!(
+                console.output.lock().unwrap().text,
+                if cancel {
+                    "second-done"
+                } else {
+                    "secondfirst-last-done"
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_output_is_not_replayed_by_its_successor() {
         let console = Arc::new(Console::new(1024, false, false));
         let mut engine = async_calls::PendingCalls::default();
@@ -335,12 +381,9 @@ mod tests {
     #[tokio::test]
     async fn output_keeps_submission_order_when_polled_backwards() {
         let console = Arc::new(Console::new(1024, false, false));
-        let first = console
-            .pending
-            .write(&console, Stream::Out, b"first".to_vec(), Profile::new());
-        let last = console
-            .pending
-            .write(&console, Stream::Err, b"last".to_vec(), Profile::new());
+        let queue = OutputQueue::default();
+        let first = queue.write(&console, Stream::Out, b"first".to_vec(), Profile::new());
+        let last = queue.write(&console, Stream::Err, b"last".to_vec(), Profile::new());
         assert_eq!(last.reply.await.unwrap(), 4);
         assert_eq!(first.reply.await.unwrap(), 5);
         assert_eq!(console.output.lock().unwrap().text, "firstlast");
@@ -350,18 +393,20 @@ mod tests {
     #[tokio::test]
     async fn restore_does_not_replay_unpolled_output() {
         let console = Arc::new(Console::new(1024, false, false));
-        drop(
-            console
-                .pending
-                .write(&console, Stream::Out, b"old".to_vec(), Profile::new()),
-        );
+        let mut engine = async_calls::PendingCalls::default();
+        engine.inbox.lock().unwrap().negotiated = true;
+        Request::Write(Stream::Out, b"old".to_vec())
+            .submit(&console, &engine.inbox, &Profile::new())
+            .unwrap();
+        engine.clear();
         console.forget();
-        console
-            .pending
-            .write(&console, Stream::Out, b"new".to_vec(), Profile::new())
-            .reply
+        Request::Write(Stream::Out, b"new".to_vec())
+            .submit(&console, &engine.inbox, &Profile::new())
+            .unwrap();
+        futures::future::poll_fn(|cx| engine.poll_batch(cx))
             .await
             .unwrap();
+        engine.delivered();
         assert_eq!(console.output.lock().unwrap().text, "new");
     }
 
