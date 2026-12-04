@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796183885968,
+  "lastUpdate": 1796358378641,
   "repoUrl": "https://github.com/hyperlight-dev/hyperlight-unikraft",
   "entries": {
     "python-shell benchmarks": [
@@ -9279,6 +9279,188 @@ window.BENCHMARK_DATA = {
           {
             "name": "snapshot-size/stdlib",
             "value": 110,
+            "unit": "MiB"
+          },
+          {
+            "name": "rss/compute",
+            "value": 4,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/hello",
+            "value": 3,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/mount",
+            "value": 4,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/stdlib",
+            "value": 5,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "danbugs",
+            "username": "danbugs",
+            "email": "danilochiarlone@gmail.com"
+          },
+          "committer": {
+            "name": "danbugs",
+            "username": "danbugs",
+            "email": "danilochiarlone@gmail.com"
+          },
+          "id": "19a6d5c4bea4f155b75501a74296bec6f61fa87c",
+          "message": "kernel: keep the arm64 clock running across a snapshot\n\nA guest asleep when the host took a snapshot slept its whole sleep again\non arm64: the first entry after `snapshot()` is the after-restore one,\nwhich re-anchored the monotonic clock on its last reading, from before the\nguest halted.  timer_snapshots_restore_between_async_steps fails on it on\nmacOS and Windows arm64 (#354), where it had not run before.\n\nThe kernel now puts the clock back on any entry but `resume`.  Both\nkernels and the native fixture are rebuilt: the x86 ones differ by the\nline numbers in dispatch.c alone.\n\nSigned-off-by: danbugs <danilochiarlone@gmail.com>",
+          "timestamp": "2026-12-03T20:10:53Z",
+          "url": "https://github.com/hyperlight-dev/hyperlight-unikraft/commit/19a6d5c4bea4f155b75501a74296bec6f61fa87c"
+        },
+        "date": 1796358376971,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cold/compute",
+            "value": 9267.17,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/hello",
+            "value": 8973.865,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/mount",
+            "value": 9235.51,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/stdlib",
+            "value": 9188.488,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/compute",
+            "value": 70.926,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/hello",
+            "value": 54.202,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/mount",
+            "value": 69.573,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/stdlib",
+            "value": 87.503,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/compute",
+            "value": 64.39,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/hello",
+            "value": 48.628,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/mount",
+            "value": 61.747,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/stdlib",
+            "value": 83.069,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/compute",
+            "value": 17.927,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/hello",
+            "value": 14.955,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/mount",
+            "value": 20.357,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/stdlib",
+            "value": 20.95,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/compute",
+            "value": 1.486,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/hello",
+            "value": 0.244,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/mount",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/stdlib",
+            "value": 4.924,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/compute",
+            "value": 160.955,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/hello",
+            "value": 108.614,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/mount",
+            "value": 156.258,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/stdlib",
+            "value": 163.908,
+            "unit": "ms"
+          },
+          {
+            "name": "snapshot-size/compute",
+            "value": 110.1,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/hello",
+            "value": 110.1,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/mount",
+            "value": 110.1,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/stdlib",
+            "value": 110.1,
             "unit": "MiB"
           },
           {
