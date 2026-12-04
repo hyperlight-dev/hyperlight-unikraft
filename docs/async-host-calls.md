@@ -95,16 +95,19 @@ returns a report rather than calling `Yield`.
 All fields are little-endian:
 
 ```
-u32 version = 1
+u32 version = 2
 u64 ns_until_deadline // 0: no timer
 u32 flags            // 0, 1: call started, 2: call done
 i32 status
 u32 result_length
 u32 batch_length
 u32 request_count    // 0..64
+u64 execution_id     // owner of submissions and cancellations; 0: root
+u32 events_length    // 0..1536, a multiple of 24
 u8 result[result_length]
 u8 batch[batch_length] // version-2 submission envelope, or empty
 u64 request_ids[request_count]
+u8 execution_events[events_length] // ExecutionEvents records
 ```
 
 The report including IDs fits in `hl_hcall_max_payload()` bytes. Before halting,
@@ -114,12 +117,23 @@ IDs without polling them. Cancellation and delivery cleanup retain their
 ownership. Malformed reports or failed submissions poison the sandbox until
 restore. The deadline is anchored before host operations are prepared.
 
+Each queued batch belongs to one execution. Changing ownership flushes the
+previous batch under its original context; halt returns carry that context
+explicitly. Submission futures, sockets and cancellation IDs therefore stay
+with their command even when the shared yield worker publishes the batch.
+Executable loading before exec commits, and command teardown, use the immediate
+boot/control path so launch and kill do not drive embedder futures. As at boot,
+filesystem backends must complete these operations immediately or return `EAGAIN`.
+Filesystem calls from the running executable use normal batching.
+Command lifecycle events travel in the same halt report and are applied after
+submissions. More than 64 events overflow through `ExecutionEvents` as before.
+
 All returned submissions produce completions, including immediately ready
 network results; no guest thread is left runnable behind an idle report.
 Capacity-triggered flushes still use `AsyncHostCallBatch`, preserving immediate
 network replies. If the application result and requests do not fit together,
 the guest flushes requests separately and returns the yield/result report.
-An application result that leaves no room even for the 32-byte report header
+An application result that leaves no room for the 44-byte header and command events
 uses `CallDone` before returning an empty-result yield report, preserving the
 existing maximum result size.
 
@@ -228,6 +242,391 @@ operations completing after cancellation or restore, including when changing
 mount permissions. An oversized directory reply reports `EOVERFLOW` if the
 completion tag would exceed the host-call limit.
 
+## Command process trees
+
+Enable the opt-in `command` feature for the command API and host implementation:
+
+```toml
+hyperlight-unikraft = { version = "0.21", features = ["command"] }
+```
+
+Kernel support is unconditional; legacy drivers and `.boot()` are unchanged.
+Without the feature, command handlers, execution routing and snapshot persistence
+are absent; shared wire handling rejects command-owned reports.
+Snapshots captured with the feature require it on restore, including app snapshots,
+because they retain host-function signatures. Feature-disabled app snapshots can
+be restored by either build; recapturing with `command` makes it required.
+
+Run the [example](../examples/sandbox_commands.rs) on Linux with Docker, just,
+GCC, Rust and KVM to see concurrent commands, streaming output and descendant cleanup:
+
+```sh
+just build-rootfs c
+mkdir -p build-elfloader/bins/c
+gcc -O2 -Wall -static-pie -fPIE -pthread -o build-elfloader/bins/c/command examples/c/command.c
+cargo run --features command --example sandbox_commands
+```
+
+`boot_commands()` returns a `CommandSandbox`, bypassing `.entry()` and auto-detected
+drivers. It stays alive with zero commands. Commands require absolute guest
+executable paths, UTF-8 arguments, and optional environment/cwd settings; there is
+no shell parsing or PATH search. Stdio defaults to `/dev/null`.
+
+```rust,no_run
+use hyperlight_unikraft::{SandboxBuilder, command::Stdio};
+
+# async fn example() -> hyperlight_unikraft::Result<()> {
+let sandbox = SandboxBuilder::from_initrd("build-elfloader/c-rootfs.cpio")
+    .boot_commands()?;
+let first = sandbox.command("/usr/local/bin/first")
+    .arg("one argument with spaces")
+    .stdout(Stdio::piped())
+    .spawn().await?;
+let second = sandbox.command("/usr/local/bin/second").spawn().await?;
+let (first, second) = futures::try_join!(
+    first.wait_with_output(),
+    second.wait_with_output(),
+)?;
+assert!(first.status.success() && second.status.success());
+# Ok(())
+# }
+```
+
+### Driving and lifecycle
+
+Each root and its descendants share an execution identity across exec and
+reparenting, owning their futures, sockets and timers. Limits are sandbox-wide:
+1024 outstanding host operations, 1024 sockets and 1024 active executions.
+These are scheduling/resource boundaries, not security namespaces.
+
+`wait()` drives the selected tree and shared kernel infrastructure. VM entry is
+serialized; embedder futures run outside its lock. There is no background runner.
+Pipes do not drive execution: poll I/O alongside `wait()` or use
+`wait_with_output()` to drain both output streams. Cross-tree IPC may require
+driving both trees. CPU-bound guest code needs the interrupt handle for preemption.
+
+| Operation | Behavior |
+|---|---|
+| `spawn().await` | Launch an executable; queued cancellation does not launch it. |
+| `wait().await` / `try_wait()` | Report the root status after tree cleanup; `try_wait()` does not drive progress. Root exit kills remaining descendants, including reparented ones. |
+| `kill().await` | Kill the tree and cancel its host work without polling futures. Preserve host-buffered output, discard unforwarded output, and close stdin. Already-completed kills are no-ops. |
+| Drop child | Terminate its tree; defer cleanup while VM/lifecycle locks are busy. Errors are logged and retained; use `kill()` to receive them directly. |
+| `park()` | Consume the child without VM entry, retaining its execution ID and logical streams while releasing host futures, sockets and timers. |
+| `ChildInfo::restore().await` | Reacquire an exclusive handle for a parked execution; resources are reconstructed on first drive. |
+
+Spawn, kill, child restoration and snapshot operations await contention without
+holding locks or strong sandbox references between polls. Parking, listing and
+`try_wait()` are synchronous. Boot and the app snapshot API are unchanged.
+Cancelling a borrowed wait preserves the child; cancelling owning helpers
+(`wait_with_output`, `output`, `status`) drops it and terminates the tree.
+Waiting closes stdin still held by the child; take it first to manage EOF yourself.
+`status()` does not drain piped output.
+
+Do not block a synchronous host callback on lifecycle operations needing the same
+VM lock. Async callbacks may await kills, but snapshot/restore operations needing
+their own active driver must be performed by an external task.
+
+Parking invalidates taken stream handles with `BrokenPipe`, even after restoration;
+untaken streams and buffered bytes survive. First drive interrupts unfinished calls
+with `EINTR` and preserves completed data replies, except resource-dependent
+replies such as socket readiness or leased process-console input. Cancelling a
+console read returns its lease to the shared reader, so its reply is not replayed.
+Listeners/unconnected sockets are recreated under policy; established connections
+become dead (EOF/EPIPE), and rebinding errors are reported. Timers retain their
+deadlines. Cancellation never undoes external effects or makes retries safe.
+
+`CommandSandbox` is non-cloneable. Builders and children hold weak references;
+pipes retain only host-side state. Dropping the owner releases the VM and host
+resources, wakes waiters, and reports unfinished children as SIGKILL. Completed
+status and buffered output remain available; stdin fails with `BrokenPipe`.
+Keep children alive while using taken pipes: dropping or parking them invalidates
+those handles, even after completion.
+
+### Child lookup
+
+`sandbox.children()` captures a read-only, execution-ID-ordered listing.
+Membership and launch metadata are fixed; `parked()` and `completed()` stay live.
+Use iteration, `get(index)`, `by_id(id)` or `by_name(name)`; indexing by position,
+ID or name panics if absent. Metadata includes PID, executable, arguments, cwd,
+resolved environment and stdio configuration. Environment values may contain
+secrets: avoid logging full metadata.
+
+Optional `.name("worker")` values are sandbox-local, case-sensitive, nonempty,
+NUL-free and unique among unfinished commands (`AlreadyExists` on duplicates).
+Names survive snapshots and are released on completion.
+
+Use `children.by_id(child.park())` or name lookup, then `info.restore().await`
+to reacquire a parked child. `info.kill().await` works on parked or active commands.
+Completion removes commands from new listings and snapshots; existing handles
+retain status/output. Listing does not drive or retain the sandbox.
+After in-place snapshot replacement, obtain a fresh listing: stale metadata
+cannot restore or kill replacement executions.
+
+### Streams
+
+Streams implement both futures and Tokio `AsyncRead` / `AsyncWrite`; qualify
+overlapping extension methods if importing both. Tokio `shutdown()` and futures
+`close()` send stdin EOF. `Stdio::piped()` has 64 KiB capacity and 4 KiB transport
+chunks; drain output alongside the wait to avoid deadlock. Output-only alternatives:
+
+| Mode | Behavior when unread output fills the buffer |
+|---|---|
+| `Stdio::head(capacity)` | Retain buffered bytes; discard incoming overflow |
+| `Stdio::tail(capacity)` | Evict oldest bytes; retain newest output |
+| `Stdio::unbounded()` | Grow to retain all unread output |
+
+Head/tail capacities are bytes; zero discards everything. Reads free space, and
+overflow does not close the pipe. Dropping a reader fails subsequent guest writes.
+Using these modes for stdin fails with `InvalidInput`.
+`dropped_bytes()` reports cumulative discarded bytes (saturating at `u64::MAX`);
+collection helpers expose `stdout_dropped` / `stderr_dropped`.
+
+> **Warning:** `Stdio::unbounded()` allows guest output to exhaust host memory.
+> Prefer head/tail buffering for untrusted workloads unless an independent host
+> memory budget is enforced.
+
+`output()` and `wait_with_output()` also collect into unbounded vectors.
+`output()` preserves configured modes, replacing null outputs with pipes.
+For bounded final head/tail capture, spawn, wait without draining, then read while
+keeping the child alive. Capacity limits unread buffers, not collected output.
+
+Independent roots do not inherit each other's command descriptors; cross-tree
+socket sharing is unsupported. Interpreter images can launch fresh interpreter
+processes, but commands cannot use the legacy driver's interpreter state.
+App and command sandboxes cannot be converted into one another. Kernels or
+snapshots without the command-service handshake are rejected.
+
+### Command snapshots
+
+`snapshot().await` captures the VM, command metadata and stream bookkeeping without
+driving, parking or cancelling the original commands. Capture excludes concurrent
+VM entries, host-call polls and handle/pipe operations. No futures or live host I/O
+resources are serialized. Restored commands start parked and interrupt unfinished
+calls with `EINTR` on first drive.
+
+Pending stdin and retained data replies are checkpointed into guest memory without
+running application threads or polling futures; socket-dependent replies are
+excluded. Host-staged and guest-unread stdin share a 64 KiB budget: only guest
+consumption releases capacity. Checkpoint acknowledgments preserve byte/EOF order
+and prevent duplicates.
+
+Host-buffered output stays with the original readers and is **not copied**.
+Restored output buffers start empty; guest-held output may arrive later.
+Stream settings, closure state and loss counters survive. Live parking, unlike
+snapshot restoration, retains buffered output. Completed commands are excluded;
+their existing handles remain usable and cannot affect replacement executions.
+
+```rust,ignore
+let id = child.execution_id();
+let snapshot = sandbox.snapshot().await?;
+
+let output = child.wait_with_output().await?;
+
+// Park or drop all unfinished children before replacing the current guest state.
+sandbox.restore(&snapshot).await?;
+let child = sandbox.children()[id].restore().await?;
+```
+
+For an independent clone, use `SandboxBuilder::from_command_snapshot(&snapshot)`,
+reconfigure host functions, mounts and networking, then call `boot_commands()`.
+The typed builder cannot call `.boot()`; app and command loaders reject each
+other's snapshots. Boot/restore do not drive commands: reacquire them through
+`children()` and `info.restore().await`. In-place restore requires parking or
+dropping unfinished children; old taken pipes remain invalid and execution-ID
+allocation never rewinds.
+
+Disk helpers are `save_command_snapshot` / `load_command_snapshot`, or:
+
+```rust,ignore
+let snapshot = sandbox.snapshot_to("saved-commands").await?;
+let restored = SandboxBuilder::from_command_snapshot_dir("saved-commands")?
+    // Supply the required host functions, mounts and network policy again.
+    .boot_commands()?;
+let child = restored.children()["worker"].restore().await?;
+
+// Park or drop unfinished children before an in-place restore.
+sandbox.restore_from("saved-commands").await?;
+```
+
+`snapshot.compact(None)` merges live guest memory into one layer.
+`compact(Some(&base))` preserves immutable base layers and merges remaining live
+pages; the base must have the same layout. Compaction is synchronous, preserves
+command state, and changes neither input. Saves include referenced base blobs.
+
+The OCI image adds versioned command-state and original-manifest layers, with
+all required blobs reachable from the published tag and no companion files.
+The loader checks sizes, SHA-256 digests and manifest consistency, then uses a
+private index without changing the source. Raw Hyperlight loaders reject these
+extensions. Publication is atomic; a failed save may leave unreferenced blobs but
+preserves the previous tag. Repeated saves retain old blobs.
+
+Command format **7** stores metadata/bookkeeping in its added layer; stdin and
+retained replies live in guest memory. Earlier snapshots must be recreated,
+including app snapshots predating kernel/host contract **26**.
+Unknown formats and missing/corrupt state are rejected.
+
+**Load only trusted snapshots.** Command state has no fixed size cap and needs
+proportional host memory; Hyperlight's config/manifest/index limits remain 1 MiB.
+Checksums are not authentication. Protect environment and pipe data, and keep
+backing blobs intact while snapshots/sandboxes use their memory mappings.
+Disk I/O is synchronous, outside capture locks. Connections are not cloned;
+timers follow the existing snapshot clock policy.
+
+### Attribution and control wire format
+
+The kernel service negotiates version 12 through `CommandServiceVersion() -> u64`
+and acknowledges support with `CommandServiceReady() -> i32` at boot and restore.
+At fresh boot, `CommandBootMode() -> i32` requests command-only mode (1 rather
+than 0). In that mode the kernel skips the boot application, keeps init alive
+when no children remain, and acknowledges with `CommandBootReady() -> i32`.
+The mode survives snapshots; restore repeats the acknowledgment without changing it.
+The old `HLCALL_IOC_COMMAND_DRIVER` (ioctl 6) returns `EOPNOTSUPP`, allowing old
+exec-driver images to continue serving legacy calls without command dispatch.
+The entry pump routes `CommandSpawn` and `CommandKill` directly to a single
+init-owned launcher thread. It temporarily attaches the execution identity while
+creating the child; the child configures its own descriptors and cwd and calls
+`execve`. Launch success is reported only after the new image is committed.
+The launcher detaches after reporting success or failure.
+There is no per-command supervisor thread or blocking `waitpid`: kernel
+process-exit hooks record root status, reap it, and terminate descendants.
+Execution identity and command policy live in `plat/hyperlight`: ordinary
+threads use platform UKTLS state, while TLS-less socket readiness workers have
+platform-owned metadata without inheriting POSIX descriptor tables. Generic
+libraries expose init-service lifecycle events, a scheduler eligibility event,
+and predicate-based process termination rather than depending on Hyperlight.
+Before a host call whose owner changed,
+the transport sends `ExecutionContext(u64) -> i32` under the same transport
+lock as the following call. Socket rescans and resource destruction use the
+resource owner's identity, never the currently polled host handle.
+
+Before scheduling on each entry, `ExecutionEnter() -> bytes` returns a
+little-endian `u64` execution ID followed by a one-byte resource-restore flag.
+Only that execution's threads and execution-zero infrastructure
+are eligible to run. Other trees remain queued even when their timers expire;
+their deadlines and socket readiness are not serviced by this entry. Runnable
+foreign threads do not prevent returning to the host. This gate is independent
+of ordinary blocking and wakeups. Spawn and kill select their target too.
+Shared supervisor and guest-init bookkeeping can run, but not another command's
+application threads. This is scheduling isolation, not a PID/filesystem namespace:
+applications deliberately synchronizing across trees still require both trees
+to be driven. CPU-bound guest code still requires the interrupt handle to preempt.
+
+The restore flag marks the first entry after resource teardown.
+After delivering retained completion records, the kernel reconstructs only
+the selected execution's sockets, retires its old request IDs, and finishes
+remaining async waits with `EINTR` before scheduling. An empty version-1
+completion batch is valid for this entry. Stdio readiness watches are rearmed
+against the restored host buffers without closing descriptors. Readiness waits
+never consume input or commit output, so interrupted waits cannot lose or
+duplicate a transfer.
+
+`CommandSpawn` carries one NUL-delimited string: version, execution ID,
+argument count (excluding argv[0]), environment count, piped-stream bitmask
+(stdin/stdout/stderr), cwd, executable, arguments, and `KEY=VALUE` entries.
+The numeric fields are decimal. A final NUL is required. `CommandKill`
+carries the execution ID as a decimal string. It uses
+`HLCALL_IOC_EXECUTION_KILL` (ioctl 9, `u64`) to signal all matching processes,
+excluding guest init and the launch driver. It uses inherited
+execution identity, not current parent PIDs or process groups.
+During whole-tree termination, the kernel cancels execution-owned async waits
+and refuses new I/O waits so cleanup does not need another host
+completion batch. Socket readiness workers stop waiting on the host while
+process teardown closes their sockets.
+The normal named-call completion
+acknowledges control delivery, **not** process exit.
+
+`HLCALL_IOC_COMMAND_EVENT` (ioctl 7, two `i32`s) commits the launch: kind 0,
+with a positive root PID or negative spawn errno, then detaches the driver.
+This ioctl makes no host call. Root exit kills remaining application processes
+and cancels their pending async waits; completion still waits for all
+execution-owned threads, including socket readiness workers.
+
+`CommandYield(ns, flags, status, result, records)` carries the usual `Yield`
+fields plus lifecycle records. Each 24-byte little-endian record contains
+`u64 execution_id, i32 pid, i32 wait_status, i32 errno, u32 flags`.
+Flags are started (1), root exited (2), all threads completed (4),
+stdin/stdout/stderr closed (8/16/32), and launch failed (64).
+Up to 64 records ride on the yield; overflow batches use `ExecutionEvents(bytes)`.
+Events are observable at the same host boundary as before, including EOF
+before process exit. The host closes stdin on root exit, including taken handles.
+
+The driver borrows its existing control descriptor and caches `/dev/null`
+descriptors. Piped streams use `HLCALL_IOC_COMMAND_STDIO` (ioctl 10, two `u64`s:
+stream in, descriptor out) to create execution-owned, close-on-exec file
+descriptors. The child installs them with `dup2`. They implement ordinary
+blocking/nonblocking and vectored I/O, `poll`/`epoll`, and non-seekable FIFO
+metadata without guest POSIX pipes or per-stream forwarding threads.
+Duplicated/inherited descriptors share the file lifetime; only the last close
+reports stream EOF or closes host stdin.
+Launcher-created streams use the same one-open bookkeeping: ioctl 10 cannot
+create a second independent file for an already opened stream.
+
+`CommandCheckpoint(bytes)` is a kernel-only guest entry. It commits pending
+stdin and retained host replies without entering the scheduler, applying an
+environment, polling host futures, or running application callbacks.
+While host engine and stream gates are held, the host pushes one
+unchunked external byte vector per batch, bounded by the call payload limit
+(approximately 1 MiB, reserving one receive buffer for control traffic as normal
+completion batches do). The little-endian envelope starts with `u32 version = 1,
+u32 stdin_batch_length`, followed by a stdin batch and an async reply batch:
+
+- Stdin: `u32 version = 1, u32 record_count`, then records containing
+  `u64 execution_id, u64 starting_received, u32 byte_count, u32 eof` and bytes.
+  Execution IDs are strictly increasing.
+- Replies: the usual completion format, `u32 version = 1, u32 record_count`,
+  then `u64 request_id, u32 byte_count` and the tagged reply bytes.
+  Request IDs are strictly increasing and may span multiple executions.
+
+The kernel validates both sub-batches before publishing either. Stdin goes into
+preallocated queues. Replies use normal async completion delivery: copy to the
+waiting thread's existing reply buffer, mark its wait complete and wake it,
+without scheduling it. Already-completed waits survive restore; unresolved
+waits still receive `EINTR` on first drive. Socket-dependent replies remain
+excluded, and checkpoint delivery refuses callback-based resource waits.
+Stdin sequence numbers and already-completed reply checks make retries
+idempotent. A successful return acknowledges the entire batch; the host then
+discards those retained reply bytes. Earlier successful batches remain committed
+if a later one fails. No host calls are made while committing a batch.
+
+All pending input, EOF and retained replies use one call when they fit, bounded
+batches otherwise. No new data means no checkpoint entry, preserving
+Hyperlight's cached snapshot fast path. Transferring stdin does not release write capacity.
+Reads from the guest queue report consumption through
+`CommandStdin(u64 execution, u64 received, u64 unread) -> bytes`.
+The host validates the cumulative committed count and occupancy, and wakes
+writers only when occupancy decreases. The response is tag 0 and an EOF byte,
+set only when no later host bytes remain.
+
+Guest reads drain this queue first.
+`CommandRead(u64 count) -> bytes` reads at most the requested count from host stdin
+once the guest queue is empty.
+`CommandWrite(u64 stream, bytes) -> bytes` writes one atomic output chunk.
+Both use tag 0 for success (followed by input bytes for reads), or tag 1 plus
+a little-endian Linux errno. Empty/full buffers return internal `EAGAIN`
+without consuming input or queuing a write. Guest blocking I/O then waits on
+file readiness; this does not change the public async Rust API.
+`CommandPoll(u64 stream) -> bytes` returns tag 0 plus Linux poll bits as a
+little-endian `u32`, or tag 2 plus an async request ID. A kernel callback,
+not a thread, publishes readiness and wakes file waiters when that future
+completes. Closing the file cancels its watch, killing cancels all execution
+watches, and restore invalidates old IDs and rechecks readiness.
+
+`HLCALL_IOC_COMMAND_IO` (ioctl 8) contains `u64 stream`, a buffer pointer,
+`u64 len`, and `u64 done`. Streams 1/2 write stdout/stderr; zero length reports
+EOF. Stream 0 reads at most `len` stdin bytes, including zero for an empty read,
+with a 4096-byte maximum. `CommandIo(u64 stream, u64 len, bytes) -> bytes`
+carries the requested length separately from output bytes. Its replies
+use tag 0 plus read bytes (empty for writes), tag 1 plus a little-endian Linux
+errno, or the standard tag 2 pending ID. These futures belong to the same
+execution as the requesting thread. The direct descriptor implementation instead batches final-close events into
+`CommandYield`; normal zero-length `write()` calls do not signal EOF.
+
+Each boundary reports `ExecutionTimers(Vec<u8>)`: pairs of little-endian
+`u64 execution_id, u64 nanoseconds_until_wakeup`. The host takes the earliest
+deadline for the selected execution, replacing its previous boundary's set; absent timers
+are removed. Execution zero uses the legacy deadline in the yield fields;
+kernels without Command negotiation continue to call the original `Yield`.
+
 ## Completion
 
 `step_async(Vec<u8>)` runs the normal step pump after delivering a batch:
@@ -266,7 +665,7 @@ itself is boxed, not another async wrapper around cancellation.
 
 ## Lifetime and cancellation
 
-Dropping a polled, unfinished `step` or a higher-level driving future
+For the legacy `AppSandbox` APIs, dropping a polled, unfinished `step` or a higher-level driving future
 poisons the sandbox and drops its pending host futures and results. Execution
 and snapshots then fail with `PoisonedSandbox`; an explicit successful restore
 is the recovery path. Dropping an unpolled future does nothing. Cancellation
@@ -316,7 +715,7 @@ libraries may independently retry interrupted operations. The kernel's readiness
 waiter retries its idempotent wait after interruption, using the restored sockets;
 it never replays a send or connect. Timers and resource restoration remain separate.
 
-Updated kernels and snapshot contract 15 require fresh snapshots. User handler
+Updated kernels and snapshot contract 26 require fresh snapshots. User handler
 registration rejects kernels without the complete async ABI handshake. This
 change needs no additional rootfs rebuild beyond the existing Python GIL fix.
 
@@ -549,6 +948,15 @@ Build the kernels and Python runtime with `just build-kernel` and
 tests, including fresh-process pending-call interruption, and `cargo test --lib --
 --ignored` for guest parser and restore tests (which need a hypervisor and rootfs, unlike
 the ordinary library unit tests).
+
+With the C rootfs and command fixture built, run
+`cargo test --features command --lib command::checkpoint_tests -- --ignored --test-threads=1`
+for combined stdin/reply capture, live and parked command disk restore,
+malformed-batch atomicity, replay safety and cached-snapshot checks.
+Run `cargo test --features command --lib command::snapshot::tests -- --include-ignored` for the exact
+round-tripping state larger than 16 MiB, failed-save atomicity, extension validation,
+read-only imports and backing-file lifetime checks. The command integration
+tests also restore a copy containing only blobs reachable from the published image.
 
 ### Driving performance baseline
 
