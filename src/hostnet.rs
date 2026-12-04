@@ -483,6 +483,20 @@ impl SocketTable {
         })
     }
 
+    /// The guest port of stream socket `fd`, which the host bound at the
+    /// redirect address on `port`, a port it picked: `port`, unless another
+    /// of the guest's sockets goes by it already (one bound to a port of
+    /// the guest's choosing, which the host binds elsewhere, and so leaves
+    /// free for the host to pick); then the next port up, wrapping around,
+    /// that none goes by.  The host socket stays where it is: binding it
+    /// again would take a new socket, without the options the guest set.
+    fn guest_port_for(&self, fd: i32, port: u16) -> u16 {
+        (port..=u16::MAX)
+            .chain(1..port)
+            .find(|&p| !self.guest_port_taken(fd, p))
+            .unwrap_or(port)
+    }
+
     /// Bind the host socket of stream socket `fd` (of family `af`) at the
     /// redirect address, on a port the host picks, and return that port.
     fn bind_at_redirect(&self, fd: i32, af: AddressFamily, redirect: IpAddr) -> Res<u16> {
@@ -922,9 +936,11 @@ impl Net {
     /// `connect` binds it where the guest asked.  A bind to port 0 is how
     /// a server asks for any port, and the guest may ask which before it
     /// listens, so it is bound at the redirect address at once, and the
-    /// guest is told the port the host got.  `getsockname` gives the guest
-    /// the address it bound, and [`Self::listen_addr`] the embedder the
-    /// host's.  Datagram sockets are bound where the guest asks.
+    /// guest is told the port the host got, or the next one if another of
+    /// its sockets goes by that one ([`SocketTable::guest_port_for`]).
+    /// `getsockname` gives the guest the address it bound, and
+    /// [`Self::listen_addr`] the embedder the host's.  Datagram sockets are
+    /// bound where the guest asks.
     fn bind(&self, fd: i32, addr: SocketAddr) -> Res<()> {
         self.allow_bind(&addr)?;
         let mut tbl = self.table();
@@ -966,7 +982,7 @@ impl Net {
         let guest = if addr.port() == 0 {
             let port = tbl.bind_at_redirect(fd, af, redirect)?;
             GuestBind {
-                addr: SocketAddr::new(addr.ip(), port),
+                addr: SocketAddr::new(addr.ip(), tbl.guest_port_for(fd, port)),
                 host_bound: true,
             }
         } else {
@@ -1001,7 +1017,7 @@ impl Net {
     /// the redirect address, if it is not bound yet: one the guest bound
     /// to a port of its choosing (which the guest keeps seeing), or one
     /// it never bound, which Linux gives a port of its own at `listen`
-    /// (the port the host picks).
+    /// (the port the host picks, named as for a bind to port 0).
     fn redirect_listener(tbl: &mut SocketTable, fd: i32, redirect: IpAddr) -> Res<()> {
         let meta = tbl.meta(fd)?;
         // A datagram socket or an accepted connection: the host's listen
@@ -1028,7 +1044,7 @@ impl Net {
                 } else {
                     Ipv4Addr::UNSPECIFIED.into()
                 };
-                SocketAddr::new(any, port)
+                SocketAddr::new(any, tbl.guest_port_for(fd, port))
             }
         };
         tbl.set_guest(
@@ -1363,10 +1379,11 @@ impl Net {
 
     /// Where the host listens for the guest's TCP listener on guest port
     /// `port`: under a listen redirect, the redirect address and the port
-    /// the host picked; otherwise the address the guest bound.  A guest
-    /// that bound port 0 got the host's port, and is known by it.  `None`
-    /// if no socket of the guest's listens on `port`.  Of two that do (no
-    /// redirect, `SO_REUSEPORT` or different addresses), the first made.
+    /// the host picked; otherwise the address the guest bound.  A socket
+    /// the guest bound to port 0 is known by the port it was told (see
+    /// [`Self::bind`]).  `None` if no socket of the guest's listens on
+    /// `port`.  Of two that do (no redirect, `SO_REUSEPORT` or different
+    /// addresses), the first made.
     pub(crate) fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
         let tbl = self.table();
         let (_, host) = tbl
@@ -4426,6 +4443,34 @@ mod tests {
         assert_eq!(local.ip(), IpAddr::from(Ipv4Addr::UNSPECIFIED));
         assert_eq!(net.listen_addr(local.port()), Some(loopback(local.port())));
         std::net::TcpStream::connect(loopback(local.port())).unwrap();
+    }
+
+    /// A listener bound to a port of the guest's choosing listens on
+    /// another host port, so the host may pick the guest's port for a
+    /// socket bound to port 0, or one that listens unbound (#294).  That
+    /// socket is then known by the next port none goes by, so that each
+    /// guest port still names one listener.
+    #[test]
+    fn listen_redirect_names_port_zero_listeners_apart_from_chosen_ports() {
+        let net = redirected_net();
+        let chosen = tcp(&net);
+        bind_and_listen(&net, chosen, unspecified(50_000));
+        // Bound, not listening yet: its port is taken all the same.
+        net.bind(tcp(&net), unspecified(50_001)).unwrap();
+        let picked = tcp(&net);
+        let tbl = net.table();
+        // What `picked` is known by if the host hands it 50000.
+        assert_eq!(tbl.guest_port_for(picked, 50_000), 50_002);
+        // A port no other socket goes by stays the host's.
+        assert_eq!(tbl.guest_port_for(picked, 50_002), 50_002);
+        assert_eq!(tbl.guest_port_for(chosen, 50_000), 50_000);
+        drop(tbl);
+
+        // The port names wrap around past the last.
+        let net = redirected_net();
+        net.bind(tcp(&net), unspecified(u16::MAX)).unwrap();
+        let picked = tcp(&net);
+        assert_eq!(net.table().guest_port_for(picked, u16::MAX), 1);
     }
 
     /// A client that chose its source port is bound where it asked, at

@@ -86,6 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Under `SandboxBuilder::redirect_listeners`, a socket bound to port 0, or listening without a bind, was told the port the host picked even when another of the guest's sockets went by that port already (#294): a listener on a port of the guest's choosing listens on another host port, so the host could hand the port the guest chose to a later port-0 bind. Both sockets then reported the same port through `getsockname()`, and `listen_addr` reached only the first. Such a socket is now told the next port up that no other goes by, and `listen_addr` knows it by that one.
 - Nonblocking guest datagram sends no longer return `EAGAIN` solely because the
   readiness worker has not published writability, which prevented .NET DNS
   resolution. Socket address queries use the original setup handle, and
