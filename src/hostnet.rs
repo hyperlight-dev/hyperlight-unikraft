@@ -2497,6 +2497,12 @@ mod tests {
                 net.listen(listener, 1).unwrap();
                 let _peer =
                     std::net::TcpStream::connect(net.local_addr(listener).unwrap()).unwrap();
+                // The batched accept takes what is queued and does not wait
+                // for more, so wait for the listener first, as the other
+                // tests do before they accept: on macOS, connect() can
+                // return before the listener has the connection, and the
+                // accept would then fail with EAGAIN.
+                wait(&net, listener, POLLIN);
                 let baseline = net.table().sockets.len();
                 let mut engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
