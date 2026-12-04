@@ -4742,11 +4742,13 @@ mod tests {
         assert_eq!(net.bind(cli, loopback(0)), Err(errno::EINVAL));
 
         let u = udp(&net);
-        let at = loopback(free_port());
-        net.bind(u, at).unwrap();
-        assert_eq!(net.local_addr(u), Ok(at));
+        // A free TCP port need not be available for UDP, especially on Windows.
+        net.bind(u, unspecified(0)).unwrap();
+        let at = net.local_addr(u).unwrap();
+        assert_eq!(at.ip(), IpAddr::from(Ipv4Addr::UNSPECIFIED));
+        assert_ne!(at.port(), 0);
         let probe = std::net::UdpSocket::bind(loopback(0)).unwrap();
-        probe.send_to(b"x", at).unwrap();
+        probe.send_to(b"x", loopback(at.port())).unwrap();
         assert_eq!(recv(&net, u), b"x");
     }
 
