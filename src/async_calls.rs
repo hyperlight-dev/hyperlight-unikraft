@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -22,7 +22,7 @@ pub(crate) fn pending_reply(id: u64) -> Vec<u8> {
 const MAX_PENDING: usize = 1024;
 const MAX_BATCH_COUNT: usize = 64;
 // Leave a receive buffer for control traffic as well as the framing reserve.
-const MAX_BATCH_BYTES: usize = CALL_PAYLOAD_MAX - H2G_BUFFER_SIZE;
+pub(crate) const MAX_BATCH_BYTES: usize = CALL_PAYLOAD_MAX - H2G_BUFFER_SIZE;
 const _: () = assert!(8 + 12 + HOST_CALL_MAX <= MAX_BATCH_BYTES);
 enum CompletionEvent {
     Call(u64, Vec<u8>),
@@ -62,10 +62,17 @@ impl Drop for CancelCleanup {
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub negotiated: bool,
-    next_id: u64,
+    budget: Arc<Mutex<Budget>>,
     outstanding: HashMap<u64, AbortHandle>,
     queued: Vec<(u64, Operation)>,
     cleanup: HashMap<u64, CancelCleanup>,
+}
+
+#[derive(Default)]
+struct Budget {
+    next_id: u64,
+    outstanding: usize,
+    guest_ids: HashSet<u64>,
 }
 
 impl Inbox {
@@ -85,10 +92,12 @@ impl Inbox {
             .iter()
             .filter(|id| self.outstanding.contains_key(id))
             .count();
-        if count > MAX_PENDING - self.outstanding.len() + released {
+        let budget = self.budget.lock().unwrap();
+        if count > MAX_PENDING - budget.outstanding + released {
             return Err("too many outstanding async host calls".into());
         }
-        self.next_id
+        budget
+            .next_id
             .checked_add(count as u64)
             .filter(|id| *id < GUEST_ID_BIT)
             .ok_or("async request IDs exhausted")?;
@@ -96,10 +105,9 @@ impl Inbox {
     }
 
     pub(crate) fn check_guest_ids(&self, ids: &[u64]) -> Result<(), String> {
+        let budget = self.budget.lock().unwrap();
         for (index, id) in ids.iter().enumerate() {
-            if id & GUEST_ID_BIT == 0
-                || ids[..index].contains(id)
-                || self.outstanding.contains_key(id)
+            if id & GUEST_ID_BIT == 0 || ids[..index].contains(id) || budget.guest_ids.contains(id)
             {
                 return Err("invalid or duplicate guest request ID".into());
             }
@@ -130,6 +138,7 @@ impl Inbox {
             .remove(&id)
             .expect("new submission must be outstanding");
         self.outstanding.insert(guest_id, abort);
+        self.budget.lock().unwrap().guest_ids.insert(guest_id);
         if let Some(cleanup) = self.cleanup.remove(&id) {
             self.cleanup.insert(guest_id, cleanup);
         }
@@ -151,11 +160,18 @@ impl Inbox {
         reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
     ) -> Result<u64, String> {
         self.check_capacity(1)?;
-        let id = self
+        let mut budget = self.budget.lock().unwrap();
+        if budget.outstanding == MAX_PENDING {
+            return Err("too many outstanding async host calls".into());
+        }
+        let id = budget
             .next_id
             .checked_add(1)
+            .filter(|id| *id < GUEST_ID_BIT)
             .ok_or("async request IDs exhausted")?;
-        self.next_id = id;
+        budget.next_id = id;
+        budget.outstanding += 1;
+        drop(budget);
         let (abort, registration) = AbortHandle::new_pair();
         self.outstanding.insert(id, abort);
         let operation: Operation = Box::pin(Abortable::new(
@@ -208,18 +224,48 @@ impl Inbox {
 
     pub fn cancel(&mut self, id: u64) {
         if let Some(abort) = self.outstanding.remove(&id) {
+            {
+                let mut budget = self.budget.lock().unwrap();
+                budget.outstanding -= 1;
+                budget.guest_ids.remove(&id);
+            }
             abort.abort();
             self.queued.retain(|(queued_id, _)| *queued_id != id);
             self.cleanup.remove(&id);
         }
     }
 
+    fn delivered(&mut self, id: u64) {
+        if self.outstanding.remove(&id).is_some() {
+            let mut budget = self.budget.lock().unwrap();
+            budget.outstanding -= 1;
+            budget.guest_ids.remove(&id);
+        }
+        if let Some(mut cleanup) = self.cleanup.remove(&id) {
+            cleanup.0.take();
+            if let Some(delivered) = cleanup.1.take() {
+                delivered();
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
-        for (_, abort) in self.outstanding.drain() {
-            abort.abort();
+        {
+            let mut budget = self.budget.lock().unwrap();
+            budget.outstanding -= self.outstanding.len();
+            for (id, abort) in self.outstanding.drain() {
+                budget.guest_ids.remove(&id);
+                abort.abort();
+            }
         }
         self.queued.clear();
         self.cleanup.clear();
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -348,13 +394,7 @@ impl PendingCalls {
     pub fn delivered(&mut self) {
         let mut inbox = self.inbox.lock().unwrap();
         for id in self.batch_ids.drain(..) {
-            inbox.outstanding.remove(&id);
-            if let Some(mut cleanup) = inbox.cleanup.remove(&id) {
-                cleanup.0.take();
-                if let Some(delivered) = cleanup.1.take() {
-                    delivered();
-                }
-            }
+            inbox.delivered(id);
         }
         self.batch.clear();
     }
@@ -933,7 +973,7 @@ mod tests {
         assert_eq!(engine.batch()[20], crate::HOST_CALL_ERR);
         engine.clear();
         assert!(!engine.is_pending());
-        let previous = engine.inbox.lock().unwrap().next_id;
+        let previous = engine.inbox.lock().unwrap().budget.lock().unwrap().next_id;
         assert!(submit(&engine, "next") > previous);
         engine.clear();
         let mut inbox = engine.inbox.lock().unwrap();
@@ -942,12 +982,13 @@ mod tests {
             crate::closure_handler(|_| futures::future::ready(Ok(String::new())).boxed());
         assert!(inbox.submit("f".into(), String::new(), f.clone()).is_err());
         inbox.negotiated = true;
-        inbox.next_id = u64::MAX;
+        inbox.budget.lock().unwrap().next_id = u64::MAX;
         assert!(inbox.submit("f".into(), String::new(), f.clone()).is_err());
-        inbox.next_id = 0;
+        inbox.budget.lock().unwrap().next_id = 0;
         for id in 1..=MAX_PENDING as u64 {
             inbox.outstanding.insert(id, AbortHandle::new_pair().0);
         }
+        inbox.budget.lock().unwrap().outstanding = MAX_PENDING;
         assert!(inbox.submit("f".into(), String::new(), f).is_err());
     }
 
