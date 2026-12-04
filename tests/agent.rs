@@ -102,7 +102,10 @@ async fn first_socket_in_child_releases_captured_pipes() {
 import subprocess, sys
 r = subprocess.run(
     [sys.executable, "-c", "import socket; socket.socket().close(); print('done')"],
-    capture_output=True, text=True, check=True, timeout=5,
+    # A child that hangs never returns; one that works takes under a second
+    # on most hosts, and up to two minutes on the nested-virt Linux arm64
+    # runner (#288).
+    capture_output=True, text=True, check=True, timeout=300,
 )
 print(r.stdout.strip())
 "#,

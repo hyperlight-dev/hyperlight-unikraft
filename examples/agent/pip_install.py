@@ -17,9 +17,9 @@ r = subprocess.run(
     [sys.executable, "-m", "pip", "install",
      "--target", "/tmp/pkgs", "--quiet", pkg],
     # Generous: pip's cold start plus the network fetch runs well under a
-    # minute interactively, but the nightly's nested-virt arm64 runner is
-    # slow enough to blow past 60 s (hyperlight-dev/hyperlight-unikraft#203).
-    capture_output=True, text=True, timeout=180,
+    # minute interactively, but took eight on the nightly's nested-virt arm64
+    # runner (hyperlight-dev/hyperlight-unikraft#288).
+    capture_output=True, text=True, timeout=900,
 )
 
 if r.returncode == 0:
