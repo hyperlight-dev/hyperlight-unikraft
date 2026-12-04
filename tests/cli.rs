@@ -205,6 +205,80 @@ fn cli_snapshot_and_benchmarks_drive_guest_timers() {
     assert!(output.contains("samples=4"), "{output}");
 }
 
+/// `hluk snapshot save --env` boots the guest with the variables: the
+/// snapshot has what read them as it started (the interpreter's startup
+/// options, a program without a driver) or before it was taken (the
+/// --warm-exec code).  The driver takes the environment of each call from
+/// the restore, `snapshot run --env`, as it does without a snapshot.
+#[test]
+fn cli_snapshot_save_boots_with_env() {
+    let rootfs = require_rootfs("python");
+    let root = temp_dir("cli-snapshot-env");
+    let snapshot = root.path().join("snapshot");
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hluk"))
+            .args(args)
+            .current_dir(root.path())
+            .env("HLUK_CACHE_DIR", root.path().join("cache"))
+            .output()
+            .expect("failed to run hluk");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&[
+        "snapshot",
+        "save",
+        "--initrd",
+        rootfs.to_str().unwrap(),
+        "--scratch-mb",
+        "256",
+        "--env",
+        "PYTHONOPTIMIZE=1",
+        "--env",
+        "GREETING=hello",
+        "--warm-exec",
+        "import os, sys\nsaved = os.environ['GREETING']",
+        "--output",
+        snapshot.to_str().unwrap(),
+    ]);
+    let probe = "print(sys.flags.optimize, saved, os.environ.get('GREETING'))";
+    let snapshot = snapshot.to_str().unwrap();
+    assert_eq!(
+        run(&["snapshot", "run", snapshot, "--exec", probe]),
+        "1 hello None\n"
+    );
+    assert_eq!(
+        run(&[
+            "snapshot",
+            "run",
+            snapshot,
+            "--env",
+            "GREETING=bye",
+            "--exec",
+            probe
+        ]),
+        "1 hello bye\n"
+    );
+
+    // A program without a driver reads its environment as it starts.
+    let output = run(&[
+        "snapshot",
+        "save",
+        "--initrd",
+        rootfs.to_str().unwrap(),
+        "--scratch-mb",
+        "256",
+        "--env",
+        "APP_MODE=production",
+        "--entry",
+        "/usr/local/bin/python3 -c 'import os, time; \
+         print(\"mode\", os.environ.get(\"APP_MODE\"), flush=True); time.sleep(3600)'",
+        "--output",
+        root.path().join("server").to_str().unwrap(),
+    ]);
+    assert_eq!(output, "mode production\n");
+}
+
 #[test]
 fn cli_entry_waits_and_preserves_exit_status() {
     let rootfs = require_rootfs("python");
