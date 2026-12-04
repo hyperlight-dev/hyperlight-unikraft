@@ -49,6 +49,14 @@ and bounded-step behavior. The CLI manages its own runtime.
 Snapshots include pending host calls, which are
 [interrupted on restore](docs/async-host-calls.md#restoring-pending-host-calls).
 
+Enable the opt-in `command` Cargo feature and use `SandboxBuilder::boot_commands()`
+to run [independent executable process trees](docs/async-host-calls.md#command-process-trees)
+without a driver. Each child's wait drives its own host futures, sockets and timers;
+poll pipe I/O alongside it or use `wait_with_output()`.
+The feature gates the host API and implementation, not kernel support or legacy `.boot()`.
+[Command snapshots](docs/async-host-calls.md#command-snapshots) support disk persistence
+and compaction. Any snapshot captured with the feature requires it on restore.
+
 hyperlight-unikraft runs on **Linux** (KVM, or MSHV with `cargo build --features mshv`), **Windows** (WHP), and **macOS** on Apple silicon (HVF). On an arm64 host it embeds an arm64 kernel and runs arm64 guests; every published runtime image carries both architectures. On macOS the `hluk` binary needs the hypervisor entitlement: `codesign -f -s - --entitlements dev/macos-entitlements.plist target/release/hluk` (`cargo run` and `cargo test` do it for you, `install.sh` signs the one it installs, and an unsigned `hluk` prints a command that signs it). Hypervisor.framework allows one VM per process, so the sandboxes of one process take turns: run them from separate processes to run them side by side. A guest waiting on a timer while another sandbox runs sees its deadline pass.
 Releases carry a Windows arm64 `hluk` from v0.19.0.
 
