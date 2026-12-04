@@ -148,6 +148,37 @@ struct ExecutionImage {
     streams: [bool; 3],
 }
 
+impl ExecutionSnapshot {
+    /// Reject invalid command mode, identities, names, or saved pipe accounting.
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        if !self.command_only {
+            return Err(hyperlight_host::new_error!("snapshot is not command-only").into());
+        }
+        for entry in &self.entries {
+            if entry.id == 0 || entry.id > self.next || !ids.insert(entry.id) {
+                return Err(hyperlight_host::new_error!("invalid snapshot execution ID").into());
+            }
+            if let Some(name) = &entry.command.name
+                && (name.is_empty() || name.contains('\0') || !names.insert(name))
+            {
+                return Err(hyperlight_host::new_error!("invalid snapshot command name").into());
+            }
+            if entry.pipes.iter().any(|pipe| !pipe.bytes.is_empty())
+                || entry.pipes[0].guest_bytes > PIPE_CAPACITY
+                || (entry.pipes[0].guest_eof && !entry.pipes[0].eof && !entry.pipes[0].closed)
+                || entry.pipes[1..]
+                    .iter()
+                    .any(|pipe| pipe.guest_bytes != 0 || pipe.guest_received != 0 || pipe.guest_eof)
+            {
+                return Err(hyperlight_host::new_error!("invalid snapshot pipe state").into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Sandbox-wide command registry, ID allocator, and guest callback routing state.
 ///
 /// Completed entries are detached under the VM lock, then cleaned up and notified

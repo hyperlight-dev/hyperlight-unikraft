@@ -8,7 +8,9 @@ use futures::{
     FutureExt,
     io::{AsyncReadExt, AsyncWriteExt},
 };
-use hyperlight_unikraft::{Mount, SandboxBuilder, command::Stdio};
+use hyperlight_unikraft::{
+    Mount, SandboxBuilder, command::Stdio, load_command_snapshot, save_command_snapshot,
+};
 
 mod common;
 
@@ -39,6 +41,37 @@ fn on_next_entry<T>(hook: impl FnOnce() + Send + 'static, action: impl FnOnce() 
     tracing::subscriber::with_default(
         tracing_subscriber::registry().with(EntryHook(Mutex::new(Some(Box::new(hook))))),
         action,
+    )
+}
+
+fn command_manifest(dir: &std::path::Path) -> serde_json::Value {
+    let read = |path| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let blob = |digest: &serde_json::Value| {
+        dir.join("blobs/sha256")
+            .join(digest.as_str().unwrap().strip_prefix("sha256:").unwrap())
+    };
+    let index = read(dir.join("index.json"));
+    read(blob(&index["manifests"][0]["digest"]))
+}
+
+fn command_state_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let manifest = command_manifest(dir);
+    let state = manifest["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| {
+            layer["mediaType"] == "application/vnd.hyperlight.unikraft.command-state.v1+json"
+        })
+        .unwrap();
+    dir.join("blobs/sha256").join(
+        state["digest"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap(),
     )
 }
 
@@ -163,6 +196,72 @@ async fn output_preserves_configured_modes_and_rejects_output_only_stdin() {
         ));
     }
     assert!(sandbox.children().is_empty());
+}
+
+#[tokio::test]
+async fn output_modes_and_loss_counters_survive_snapshot_restore() {
+    // Disk restore keeps output policies and loss history, but not host-buffered bytes.
+    let dir = common::temp_dir("command-output-snapshot");
+    let sandbox = builder()
+        .host_function("gate", |_| Ok("abcdefgh".into()))
+        .boot_commands()
+        .unwrap();
+    for (mode, original, dropped) in [
+        (Stdio::head(3), &b"abc"[..], 5),
+        (Stdio::tail(3), &b"fgh"[..], 5),
+        (Stdio::unbounded(), &b"abcdefgh"[..], 0),
+    ] {
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .args(["host-echo", "gate"])
+            .stdin(Stdio::piped())
+            .stdout(mode)
+            .spawn()
+            .await
+            .unwrap();
+        let id = child.execution_id();
+        let initial_dropped = if mode == Stdio::Unbounded { 0 } else { 5 };
+        // Keep stdin open so capture observes a live command after its initial output.
+        let _stdin = child.stdin.take().unwrap();
+        assert!(child.wait().now_or_never().is_none());
+        assert_eq!(
+            child.stdout.as_ref().unwrap().dropped_bytes(),
+            initial_dropped
+        );
+        sandbox.snapshot_to(dir.path()).await.unwrap();
+        assert_eq!(
+            drain_buffered(child.stdout.as_mut().unwrap()).await,
+            original
+        );
+        child.park();
+        sandbox.restore_from(dir.path()).await.unwrap();
+        assert_eq!(sandbox.children().by_id(id).unwrap().stdio[1], mode);
+        let mut child = sandbox
+            .children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        assert_eq!(
+            child.stdout.as_ref().unwrap().dropped_bytes(),
+            initial_dropped
+        );
+        let mut stdin = child.stdin.take().unwrap();
+        // New output uses the restored policy, without replaying the old buffered bytes.
+        stdin.write_all(b"XYZ").await.unwrap();
+        stdin.close().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.stdout, b"XYZ");
+        assert_eq!(output.stdout_dropped, dropped);
+    }
 }
 
 #[tokio::test]
@@ -2199,6 +2298,81 @@ async fn stdin_snapshot_commits_eof_only_after_previously_checkpointed_bytes() {
 }
 
 #[tokio::test]
+async fn stdin_snapshots_commit_without_driving_or_releasing_backpressure() {
+    // Moving input into snapshot memory must neither consume it nor refund its pipe capacity.
+    let dir = common::temp_dir("guest-stdin-snapshot");
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let input: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&input)
+        .await
+        .unwrap();
+    assert!(
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write(b"x")
+            .now_or_never()
+            .is_none()
+    );
+    // Neither repeated checkpointing nor moving input to the guest frees space.
+    sandbox.snapshot().await.unwrap();
+    sandbox.snapshot_to(dir.path()).await.unwrap();
+    assert!(
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write(b"x")
+            .now_or_never()
+            .is_none()
+    );
+    assert!(
+        drain_buffered(child.stdout.as_mut().unwrap())
+            .await
+            .is_empty()
+    );
+    let restored = SandboxBuilder::from_command_snapshot_dir(dir.path())
+        .unwrap()
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let copy = restored.children()[id].restore().await.unwrap();
+    // Only guest reads may free capacity for the suffix, in either the original or the copy.
+    for mut child in [child, copy] {
+        let mut stdin = child.stdin.take().unwrap();
+        assert!(stdin.write(b"x").now_or_never().is_none());
+        let ((), output) = tokio::time::timeout(Duration::from_secs(5), async {
+            futures::join!(
+                async {
+                    stdin.write_all(b"after").await.unwrap();
+                    stdin.close().await.unwrap();
+                },
+                child.wait_with_output()
+            )
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, [input.as_slice(), b"after"].concat());
+    }
+}
+
+#[tokio::test]
 async fn checkpointed_stdin_wakes_guest_epoll_and_preserves_short_vectored_reads() {
     // Restored input must satisfy an existing guest readiness wait, not require a new write.
     let sandbox = builder().boot_commands().unwrap();
@@ -2722,6 +2896,73 @@ async fn restoring_a_parked_timer_does_not_restart_its_duration() {
         let _ = child.wait().now_or_never();
         assert!(child.try_wait().unwrap().unwrap().success());
     }
+}
+
+#[tokio::test]
+async fn parked_disk_snapshot_does_not_replay_delivered_host_output_or_completed_calls() {
+    // Disk restore must neither rerun a completed handler nor replay its host-buffered output.
+    let dir = common::temp_dir("command-reply-snapshot");
+    let sandbox = builder()
+        .async_host_function("gate", |_| std::future::ready(Ok("completed".into())))
+        .boot_commands()
+        .unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .args(["host-echo", "[]"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let _stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    assert!(child.wait().now_or_never().is_none());
+    child.park();
+    assert!(stdout.read(&mut [0]).await.is_err());
+    let snapshot = sandbox.snapshot().await.unwrap();
+    save_command_snapshot(&snapshot, dir.path()).unwrap();
+    drop(snapshot);
+    let snapshot = load_command_snapshot(dir.path()).unwrap();
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .async_host_function("gate", |_| -> std::future::Ready<Result<String, String>> {
+            panic!("a completed call must not run again after restoring");
+        })
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let fork_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        fork.children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(fork_output.status.success());
+    assert!(fork_output.stdout.is_empty());
+    // The live original, unlike the disk copy, still owns its previously buffered output.
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        sandbox
+            .children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"completed");
 }
 
 #[tokio::test]
@@ -3362,6 +3603,200 @@ async fn command_only_boot_rejects_snapshots_with_a_boot_process() {
         Err(hyperlight_unikraft::Error::Wait(error))
             if error.kind() == std::io::ErrorKind::InvalidInput
     ));
+}
+
+#[tokio::test]
+async fn command_disk_snapshots_exclude_host_output_but_preserve_input_and_metadata() {
+    // An OCI-only copy must carry all restorable state, without copying host output buffers.
+    let dir = common::temp_dir("command-disk-roundtrip");
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .name("buffered")
+        .args(["echo", ""])
+        .env_clear()
+        .env("TEST", "a=b")
+        .current_dir("/tmp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::unbounded())
+        .stderr(Stdio::tail(3))
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let pid = child.id();
+    let mut stdin = child.stdin.take().unwrap();
+    // Feed enough input to leave output on the host as well as work in the guest.
+    let bytes: Vec<u8> = (0..=255).cycle().take(384 * 1024).collect();
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::select(Box::pin(stdin.write_all(&bytes)), Box::pin(child.wait())),
+    )
+    .await
+    .unwrap()
+    {
+        futures::future::Either::Left((write, _)) => write.unwrap(),
+        futures::future::Either::Right((status, _)) => panic!("early exit: {status:?}"),
+    }
+    sandbox.snapshot_to(dir.path()).await.unwrap();
+    assert!(!dir.path().join("commands").exists());
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(command_state_path(dir.path())).unwrap()).unwrap();
+    let state = &state["executions"];
+    for stream in [0, 1, 2] {
+        assert_eq!(
+            state["entries"][0]["pipes"][stream]["bytes"],
+            serde_json::json!([])
+        );
+    }
+    assert!(!sandbox.children()[id].parked());
+    let buffered = drain_buffered(child.stdout.as_mut().unwrap()).await;
+    assert!(!buffered.is_empty());
+    stdin.close().await.unwrap();
+    let original = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(original.status.success());
+    assert_eq!([buffered, original.stdout.clone()].concat(), bytes);
+    drop(stdin);
+    drop(sandbox);
+
+    // Copy only OCI-reachable blobs; no hidden companion files may be required to restore.
+    let copied = common::temp_dir("command-oci-only-copy");
+    for file in ["index.json", "oci-layout"] {
+        std::fs::copy(dir.path().join(file), copied.path().join(file)).unwrap();
+    }
+    let blobs = copied.path().join("blobs/sha256");
+    std::fs::create_dir_all(&blobs).unwrap();
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("index.json")).unwrap()).unwrap();
+    let manifest = command_manifest(dir.path());
+    for descriptor in [&index["manifests"][0], &manifest["config"]]
+        .into_iter()
+        .chain(manifest["layers"].as_array().unwrap())
+    {
+        let hex = descriptor["digest"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        std::fs::copy(dir.path().join("blobs/sha256").join(hex), blobs.join(hex)).unwrap();
+    }
+    let restored = SandboxBuilder::from_command_snapshot_dir(copied.path())
+        .unwrap()
+        .mount(Mount::ro(common::require_bins("c"), "/mnt/bin"))
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let children = restored.children();
+    let info = &children["buffered"];
+    assert_eq!(info.execution_id, id);
+    assert_eq!(info.pid, pid);
+    assert_eq!(info.program, "/mnt/bin/command");
+    assert_eq!(info.args, ["echo", ""]);
+    assert_eq!(info.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(info.env, [("TEST".into(), "a=b".into())].into());
+    assert_eq!(info.stdio, [Stdio::Piped, Stdio::Unbounded, Stdio::Tail(3)]);
+    assert!(info.parked());
+    let copy = tokio::time::timeout(
+        Duration::from_secs(5),
+        info.restore().await.unwrap().wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(copy.status.success());
+    assert_eq!(copy.stdout, original.stdout);
+
+    // Overwrite the saved image after completion; the new image must omit the old command.
+    restored.snapshot_to(dir.path()).await.unwrap();
+    drop(restored);
+    let restored = SandboxBuilder::from_command_snapshot_dir(dir.path())
+        .unwrap()
+        .mount(Mount::ro(common::require_bins("c"), "/mnt/bin"))
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert!(restored.children().is_empty());
+    let child = restored
+        .command("/mnt/bin/command")
+        .args(["sleep", "0", "new"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    assert!(child.execution_id() > id);
+    assert_eq!(child.wait_with_output().await.unwrap().stdout, b"new\n");
+}
+
+#[tokio::test]
+async fn command_disk_snapshots_reject_wrong_kind_missing_state_and_corruption() {
+    // Disk validation must reject damaged inputs and preserve the prior index on failed saves.
+    let app_dir = common::temp_dir("app-snapshot-kind");
+    let mut app = builder().boot().unwrap();
+    app.snapshot_to(app_dir.path()).unwrap();
+    assert!(
+        load_command_snapshot(app_dir.path())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not a command snapshot")
+    );
+    drop(app);
+
+    let dir = common::temp_dir("command-snapshot-errors");
+    let sandbox = builder().boot_commands().unwrap();
+    let snapshot = sandbox.snapshot_to(dir.path()).await.unwrap();
+    assert!(
+        hyperlight_unikraft::load_snapshot(dir.path())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("use load_command_snapshot")
+    );
+    // Alter and remove the state blob, then verify a valid save repairs the layout.
+    let path = command_state_path(dir.path());
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["executions"]["next"] = serde_json::json!(1);
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    assert!(
+        load_command_snapshot(dir.path())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("checksum mismatch")
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(load_command_snapshot(dir.path()).is_err());
+    save_command_snapshot(&snapshot, dir.path()).unwrap();
+    assert!(load_command_snapshot(dir.path()).is_ok());
+
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .name("unsaved")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    // Fail a save after adding new work; the previously published empty image must survive.
+    let index = std::fs::read(dir.path().join("index.json")).unwrap();
+    let marker_path = dir.path().join("oci-layout");
+    let marker = std::fs::read(&marker_path).unwrap();
+    std::fs::write(&marker_path, br#"{"imageLayoutVersion":"unsupported"}"#).unwrap();
+    assert!(sandbox.snapshot_to(dir.path()).await.is_err());
+    assert_eq!(std::fs::read(dir.path().join("index.json")).unwrap(), index);
+    std::fs::write(&marker_path, marker).unwrap();
+    let previous = SandboxBuilder::from_command_snapshot_dir(dir.path())
+        .unwrap()
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert!(previous.children().is_empty());
+    drop(previous);
+    drop(child);
 }
 
 #[tokio::test]
