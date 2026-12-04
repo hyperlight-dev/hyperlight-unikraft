@@ -15,6 +15,14 @@ sha2 = "0.11"
 name = "hluk"
 path = "src/main.rs"
 
+[[example]]
+name = "basic_command"
+required-features = ["command"]
+
+[[example]]
+name = "sandbox_commands"
+required-features = ["command"]
+
 [[test]]
 name = "command"
 required-features = ["command"]
