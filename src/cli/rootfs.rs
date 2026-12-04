@@ -299,16 +299,28 @@ const ENV_VARIANTS_KEPT: usize = 4;
 /// path, different size or mtime: it was rebuilt), and those another hluk
 /// build saved (another `key`: its kernel or host functions, which this
 /// build refuses).  Without the second, every hluk upgrade left a
-/// snapshot of each guest behind for good.  Snapshots of the same file
-/// under other settings (memory, entry, `warm_exec`) are other guests and
-/// stay; of those that differ in their environment alone, the newest
+/// snapshot of each guest behind for good.  For a pulled image, those
+/// another build saved of the image at another tag go too: `--runtime`
+/// pulls an image at the tag of hluk's release, so an upgrade gives the
+/// guest another rootfs file.  Snapshots of the same file under other
+/// settings (memory, entry, `warm_exec`) are other guests and stay; of
+/// those that differ in their environment alone, the newest
 /// [`ENV_VARIANTS_KEPT`] do.  Returns how many went.
 pub fn prune_superseded(stamp: &str, keep: &Path) -> Result<usize, String> {
-    prune_among(list_snapshots()?, stamp, keep)
+    // A stamp names its rootfs by its canonical path.
+    let images = cache_dir()?.join("rootfs");
+    let images = images.canonicalize().unwrap_or(images);
+    prune_among(list_snapshots()?, stamp, keep, &images)
 }
 
-/// [`prune_superseded`] over `snapshots`.
-fn prune_among(snapshots: Vec<SnapshotEntry>, stamp: &str, keep: &Path) -> Result<usize, String> {
+/// [`prune_superseded`] over `snapshots`, with pulled images cached under
+/// `images`.
+fn prune_among(
+    snapshots: Vec<SnapshotEntry>,
+    stamp: &str,
+    keep: &Path,
+    images: &Path,
+) -> Result<usize, String> {
     let Some(rootfs) = stamp_field(stamp, "rootfs") else {
         return Ok(0);
     };
@@ -317,6 +329,11 @@ fn prune_among(snapshots: Vec<SnapshotEntry>, stamp: &str, keep: &Path) -> Resul
             .iter()
             .all(|k| stamp_field(other, k) == stamp_field(stamp, k))
     };
+    // A pulled image is cached as `<registry>/<repository>/<tag>.cpio` (or
+    // its digest's), so the files beside it are the image at other tags.
+    let image = Path::new(rootfs)
+        .parent()
+        .filter(|dir| dir.starts_with(images));
     // Snapshots keyed by an environment (see `stamp`) differ in it alone:
     // keep the newest few, so runs alternating between a few values all
     // stay warm, but each new value a run passes does not add one for good.
@@ -326,14 +343,26 @@ fn prune_among(snapshots: Vec<SnapshotEntry>, stamp: &str, keep: &Path) -> Resul
     let mut pruned = 0;
     let mut variants = Vec::new();
     for entry in snapshots {
-        if entry.dir == keep || stamp_field(&entry.stamp, "rootfs") != Some(rootfs) {
+        if entry.dir == keep {
             continue;
         }
-        if !restorable(&entry.stamp) {
+        let Some(theirs) = stamp_field(&entry.stamp, "rootfs") else {
+            continue;
+        };
+        let ours = theirs == rootfs;
+        let superseded = if ours {
+            !restorable(&entry.stamp)
+        } else {
+            // The image at another tag, under another key: what another
+            // release pulled, which no run of this build restores.
+            image.is_some_and(|dir| Path::new(theirs).parent() == Some(dir))
+                && stamp_field(&entry.stamp, "key") != stamp_field(stamp, "key")
+        };
+        if superseded {
             fs::remove_dir_all(&entry.dir)
                 .map_err(|e| format!("cannot remove {}: {e}", entry.dir.display()))?;
             pruned += 1;
-        } else if without_env(&entry.stamp) == without_env(stamp) {
+        } else if ours && without_env(&entry.stamp) == without_env(stamp) {
             let saved = fs::metadata(&entry.dir).and_then(|m| m.modified()).ok();
             variants.push((saved, entry.dir));
         }
@@ -646,10 +675,76 @@ mod tests {
             entry("other-rootfs", stamp("k0", "/s.cpio", 2, 256)),
         ];
         let keep = dir.path().join("ours");
-        assert_eq!(prune_among(snapshots, &ours, &keep), Ok(2));
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images()), Ok(2));
         let left = |name: &str| dir.path().join(name).exists();
         assert!(left("ours") && left("other-guest") && left("other-rootfs"));
         assert!(!left("rebuilt") && !left("old-hluk"));
+    }
+
+    /// Where the tests' stamps have pulled images cached.
+    fn images() -> PathBuf {
+        PathBuf::from("/cache/rootfs")
+    }
+
+    /// `--runtime` pulls an image at the tag of hluk's release, so after an
+    /// upgrade the guest's rootfs is another file: the snapshots another
+    /// build saved of the image at another tag go too.  This build's of
+    /// another tag (a project pinned to it) stay, as do another build's of
+    /// another image, and of a file beside a rootfs that was not pulled.
+    #[test]
+    fn prune_drops_what_another_build_saved_of_the_image_at_any_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = |key: &str, rootfs: &Path| {
+            format!(
+                "key={key}\nrootfs={}\nsize=1\nmtime=1\nscratch_mb=256\nentry=\nwarm_exec=\"\"\n",
+                rootfs.display()
+            )
+        };
+        let entry = |name: &str, stamp: String| {
+            let d = dir.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            SnapshotEntry {
+                dir: d,
+                stamp,
+                bytes: 0,
+            }
+        };
+        let pulled = |runtime: &str, tag: &str| {
+            images()
+                .join("ghcr.io")
+                .join("o")
+                .join("r")
+                .join(runtime)
+                .join(format!("{tag}.cpio"))
+        };
+        let ours = stamp("k1", &pulled("python", "initrd-v0.22.0"));
+        let snapshots = vec![
+            entry("ours", ours.clone()),
+            entry(
+                "before-upgrade",
+                stamp("k0", &pulled("python", "initrd-v0.21.0")),
+            ),
+            entry(
+                "dev-build",
+                stamp("k2", &pulled("python", "initrd-dev-44ee170")),
+            ),
+            entry("pinned", stamp("k1", &pulled("python", "initrd-v0.21.0"))),
+            entry(
+                "other-image",
+                stamp("k0", &pulled("node", "initrd-v0.21.0")),
+            ),
+        ];
+        let keep = dir.path().join("ours");
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images()), Ok(2));
+        let left = |name: &str| dir.path().join(name).exists();
+        assert!(left("ours") && left("pinned") && left("other-image"));
+        assert!(!left("before-upgrade") && !left("dev-build"));
+
+        let local = Path::new("/project/.hluk");
+        let ours = stamp("k1", &local.join("rootfs.cpio"));
+        let snapshots = vec![entry("beside", stamp("k0", &local.join("other.cpio")))];
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images()), Ok(0));
+        assert!(left("beside"));
     }
 
     /// A saved snapshot moves into an empty slot.  One another run placed

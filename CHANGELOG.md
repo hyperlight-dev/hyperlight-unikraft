@@ -86,6 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- An upgrade still left the warm snapshot of each `--runtime` guest in the cache for good (#362): `hluk run` removed the snapshots another `hluk` build saved only of the same rootfs file, and `--runtime` pulls an image at the tag of the `hluk` release (`…/agent:initrd-v<release>`), so after an upgrade the guest's rootfs is another file, and the old release's snapshot, a gigabyte for `agent`, was never removed. Saving a snapshot of a published image now also removes those another build saved of the image at another tag; this build's own snapshots of other tags (a project pinned to one) stay.
 - Nonblocking guest datagram sends no longer return `EAGAIN` solely because the
   readiness worker has not published writability, which prevented .NET DNS
   resolution. Socket address queries use the original setup handle, and
