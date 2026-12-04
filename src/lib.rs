@@ -108,6 +108,8 @@ const COMMAND_SNAPSHOT_METADATA: &str = "hluk.commands";
 const COMMAND_HOST_METADATA: &str = "hluk.command-host";
 
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
+#[cfg(feature = "command")]
+pub use command::snapshot::{load_command_snapshot, save_command_snapshot};
 pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
 pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
@@ -827,6 +829,13 @@ pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
 
 fn load_snapshot_image(dir: &Path) -> Result<Arc<Snapshot>> {
     let tag = snapshot_reference(dir)?;
+    #[cfg(feature = "command")]
+    if command::snapshot::is_layered(dir, tag.as_str())? {
+        return Err(hyperlight_host::new_error!(
+            "this is a command snapshot; use load_command_snapshot"
+        )
+        .into());
+    }
     let snapshot = Arc::new(Snapshot::load(dir, tag)?);
     #[cfg(not(feature = "command"))]
     check_snapshot_features(&snapshot)?;
@@ -2738,6 +2747,14 @@ impl SandboxBuilder {
     /// `dir`, where [`AppSandbox::snapshot_to`] or [`save_snapshot`] wrote it.
     pub fn from_snapshot_dir(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::from_snapshot(load_snapshot(dir)?))
+    }
+
+    /// [`from_command_snapshot`](Self::from_command_snapshot) with a snapshot
+    /// read from `dir` by [`load_command_snapshot`]. Configure host resources
+    /// again, then call [`CommandSandboxBuilder::boot_commands`].
+    #[cfg(feature = "command")]
+    pub fn from_command_snapshot_dir(dir: impl AsRef<Path>) -> Result<CommandSandboxBuilder> {
+        Ok(Self::from_command_snapshot(&load_command_snapshot(dir)?))
     }
 
     /// Register the host functions, bring the guest to a running state, and
