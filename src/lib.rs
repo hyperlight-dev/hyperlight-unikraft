@@ -2010,6 +2010,10 @@ impl GuestConfig {
 
     fn accept_halt_report(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let report = async_batch::HaltReport::decode(bytes)?;
+        anyhow::ensure!(
+            report.execution == 0 && report.events.is_empty(),
+            "command halt report requires the command feature"
+        );
         self.async_inbox
             .lock()
             .unwrap()
@@ -3850,6 +3854,25 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn command_halt_reports_require_the_feature() {
+        let config = GuestConfig::new(String::new(), None, 0, 0, vec![], None, None, None);
+        let mut root = vec![0; 44];
+        root[..4].copy_from_slice(&2u32.to_le_bytes());
+        let mut owned = root.clone();
+        owned[32..40].copy_from_slice(&1u64.to_le_bytes());
+        let mut events = root.clone();
+        events[40..44].copy_from_slice(&24u32.to_le_bytes());
+        events.extend_from_slice(&[0; 24]);
+        for report in [owned, events] {
+            let error = config.accept_halt_report(&report).unwrap_err();
+            assert!(error.to_string().contains("command feature"), "{error}");
+            assert!(config.events.lock().unwrap().is_empty());
+        }
+        config.accept_halt_report(&root).unwrap();
+        assert!(!config.events.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
