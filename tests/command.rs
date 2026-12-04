@@ -61,6 +61,19 @@ async fn read_while_running(
     }
 }
 
+async fn drain_buffered(reader: &mut (impl futures::io::AsyncRead + Unpin)) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    while let Some(read) = reader.read(&mut buffer).now_or_never() {
+        let count = read.unwrap();
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    bytes
+}
+
 #[tokio::test]
 async fn output_modes_complete_without_readers_and_preserve_drop_counts() {
     // Non-backpressuring modes must finish without readers and account for every lost byte.
@@ -954,6 +967,231 @@ async fn host_callback_can_drop_another_tree_without_the_vm_lock() {
 }
 
 #[tokio::test]
+async fn drop_during_snapshot_wakeup_is_terminated_before_snapshot_returns() {
+    // A wake-triggered drop defers under the capture lock, then finishes before return.
+    use hyperlight_unikraft::command::{Child, ChildInfo};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Context;
+
+    struct DropOnWake {
+        armed: AtomicBool,
+        child: Mutex<Option<Child>>,
+        info: ChildInfo,
+    }
+    impl futures::task::ArcWake for DropOnWake {
+        fn wake_by_ref(this: &Arc<Self>) {
+            if this.armed.swap(false, Ordering::SeqCst) {
+                drop(this.child.lock().unwrap().take());
+                assert!(
+                    !this.info.completed(),
+                    "termination must wait for the snapshot lock"
+                );
+            }
+        }
+    }
+    let sandbox = builder().boot_commands().unwrap();
+    let victim = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "60000", "victim"])
+        .spawn()
+        .await
+        .unwrap();
+    let info = sandbox.children().into_iter().last().unwrap();
+    let mut observer = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "60000", "observer"])
+        .spawn()
+        .await
+        .unwrap();
+    let wake = Arc::new(DropOnWake {
+        armed: AtomicBool::new(false),
+        child: Mutex::new(Some(victim)),
+        info: info.clone(),
+    });
+    let waker = futures::task::waker(wake.clone());
+    let mut wait = Box::pin(observer.wait());
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    // Rearm after the initial VM entry has notified the first registration.
+    assert!(
+        wait.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    wake.armed.store(true, Ordering::SeqCst);
+    let snapshot = sandbox.snapshot().await.unwrap();
+    assert!(info.completed());
+    assert!(sandbox.children().by_id(info.execution_id).is_none());
+    assert!(info.restore().await.is_err());
+    // The snapshot predates the wake-triggered drop, so its copy is still unfinished.
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert!(!fork.children()[0].completed());
+}
+
+#[tokio::test]
+async fn named_children_restore_independently_and_release_names_on_completion() {
+    // Names stay reserved while parked, fork with the command, and become reusable on exit.
+    use hyperlight_unikraft::Error;
+    use std::io::ErrorKind;
+
+    let sandbox = builder().boot_commands().unwrap();
+    let mut command = sandbox.command("/mnt/bin/command");
+    command
+        .name("worker")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().await.unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"named\n")
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    assert_eq!(child.name(), Some("worker"));
+    assert_eq!(sandbox.children()[0].name.as_deref(), Some("worker"));
+    let children = sandbox.children();
+    let info = children.by_name("worker").unwrap();
+    assert_eq!(info.execution_id, id);
+    assert_eq!(info.program, "/mnt/bin/command");
+    assert!(!info.parked());
+    assert!(matches!(info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::AlreadyExists));
+    assert!(matches!(command.spawn().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::AlreadyExists));
+    // Parking releases the driving handle, not the name reservation.
+    assert_eq!(child.park(), id);
+    assert!(info.parked());
+    let snapshot = sandbox.snapshot().await.unwrap();
+    assert!(matches!(command.spawn().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::AlreadyExists));
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    // Each sandbox owns an independent command with the same saved identity and name.
+    for source in [&sandbox, &fork] {
+        assert!(source.children().by_name("Worker").is_none());
+        let child = source
+            .children()
+            .by_name("worker")
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        assert_eq!(child.execution_id(), id);
+        assert_eq!(child.name(), Some("worker"));
+        let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"named\n");
+        assert!(source.children().by_name("worker").is_none());
+        assert!(source.children().by_id(id).is_none());
+    }
+    assert!(matches!(info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::NotFound));
+    // Completion permits name reuse; restoring the snapshot brings back its saved ID.
+    let replacement = command.spawn().await.unwrap();
+    assert_ne!(replacement.execution_id(), id);
+    drop(replacement);
+    sandbox.restore(&snapshot).await.unwrap();
+    let restored = sandbox
+        .children()
+        .by_name("worker")
+        .unwrap()
+        .restore()
+        .await
+        .unwrap();
+    assert_eq!(restored.execution_id(), id);
+    assert_eq!(restored.name(), Some("worker"));
+}
+
+#[tokio::test]
+async fn completion_and_kill_release_names_while_old_handles_remain_usable() {
+    // A finished handle retains its result without reserving or targeting a reused name.
+    use hyperlight_unikraft::Error;
+
+    let sandbox = builder().boot_commands().unwrap();
+    for kill in [false, true] {
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .name("worker")
+            .arg("echo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .await
+            .unwrap();
+        let id = child.execution_id();
+        let children = sandbox.children();
+        let info = children.by_id(id).unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut output = Vec::new();
+        if kill {
+            child.kill().await.unwrap();
+        } else {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"done\n")
+                .await
+                .unwrap();
+            let (status, read) = futures::join!(child.wait(), stdout.read_to_end(&mut output));
+            assert!(status.unwrap().success());
+            read.unwrap();
+            assert_eq!(output, b"done\n");
+        }
+        assert!(info.completed());
+        assert!(!info.parked());
+        assert!(sandbox.children().is_empty());
+        assert!(sandbox.children().by_id(id).is_none());
+        assert!(sandbox.children().by_name("worker").is_none());
+        assert!(matches!(info.restore().await, Err(Error::Wait(error))
+            if error.kind() == std::io::ErrorKind::NotFound));
+        let snapshot = sandbox.snapshot().await.unwrap();
+        // Retain the old handle while assigning its former name to a different execution.
+        let mut replacement = sandbox
+            .command("/mnt/bin/command")
+            .name("worker")
+            .args(["sleep", "60000", "replacement"])
+            .spawn()
+            .await
+            .unwrap();
+        assert_ne!(replacement.execution_id(), id);
+        child.kill().await.unwrap();
+        let status = child.wait().await.unwrap();
+        if kill {
+            assert_eq!(status.signal(), Some(9));
+            stdout.read_to_end(&mut output).await.unwrap();
+            assert!(output.is_empty());
+        } else {
+            assert!(status.success());
+        }
+        drop(child);
+        assert!(replacement.try_wait().unwrap().is_none());
+        assert_eq!(
+            sandbox.children().by_name("worker").unwrap().execution_id,
+            replacement.execution_id()
+        );
+        replacement.kill().await.unwrap();
+        // The capture excluded the finished command despite its retained handle.
+        sandbox.restore(&snapshot).await.unwrap();
+        assert!(sandbox.children().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn cancelling_a_contended_kill_keeps_the_child_registered() {
     // Cancelling before VM access must leave both the victim and its name untouched.
     use hyperlight_unikraft::command::Child;
@@ -1000,6 +1238,175 @@ async fn cancelling_a_contended_kill_keeps_the_child_registered() {
     child.kill().await.unwrap();
     assert!(sandbox.children().by_id(id).is_none());
     assert!(sandbox.children().by_name("victim").is_none());
+}
+
+#[tokio::test]
+async fn lifecycle_operations_wait_without_spinning_and_cancel_before_mutation() {
+    // Contended lifecycle futures must sleep until notified and mutate only once admitted.
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::task::Context;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (entered, receive) = mpsc::channel();
+    let barrier = Arc::new(Barrier::new(2));
+    let release = barrier.clone();
+    let sandbox = builder()
+        .host_function("gate", |_| Ok("done".into()))
+        .boot_commands()
+        .unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .name("victim")
+        .args(["sleep", "60000", "victim"])
+        .spawn()
+        .await
+        .unwrap();
+    let children = sandbox.children();
+    let checkpoint = sandbox.snapshot().await.unwrap();
+    let mut caller = sandbox.command("/mnt/bin/command");
+    caller.args(["host", "[]"]);
+    let entry = std::thread::spawn(move || {
+        on_next_entry(
+            move || {
+                entered.send(()).unwrap();
+                barrier.wait();
+            },
+            || caller.spawn().now_or_never().unwrap().unwrap(),
+        )
+    });
+    receive.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Hold the entry open while every lifecycle operation registers for availability.
+    let mut snapshot = Box::pin(sandbox.snapshot());
+    let mut restore = Box::pin(sandbox.restore(&checkpoint));
+    let mut reacquire = Box::pin(children["victim"].restore());
+    let mut kill = Box::pin(child.kill());
+    let mut info_kill = Box::pin(children["victim"].kill());
+    let mut command = sandbox.command("/mnt/bin/command");
+    command
+        .name("cancelled")
+        .args(["sleep", "60000", "cancelled"]);
+    let mut spawn = Box::pin(command.spawn());
+    fn assert_send<T: Send>(_: &T) {}
+    assert_send(&spawn);
+    assert_send(&snapshot);
+    assert_send(&restore);
+    assert_send(&reacquire);
+    assert_send(&kill);
+    assert_send(&info_kill);
+    let wakes = Arc::new(WakeCount::default());
+    let waker = futures::task::waker(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(spawn.as_mut().poll(&mut cx).is_pending());
+    assert!(snapshot.as_mut().poll(&mut cx).is_pending());
+    assert!(restore.as_mut().poll(&mut cx).is_pending());
+    assert!(reacquire.as_mut().poll(&mut cx).is_pending());
+    assert!(kill.as_mut().poll(&mut cx).is_pending());
+    assert!(info_kill.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    // Cancel spawn before releasing the entry; it must never leave a command behind.
+    drop(spawn);
+    release.wait();
+    drop(entry.join().unwrap());
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(
+        matches!(reacquire.await, Err(hyperlight_unikraft::Error::Wait(error))
+        if error.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    info_kill.await.unwrap();
+    kill.await.unwrap();
+    snapshot.await.unwrap();
+    assert!(sandbox.children().is_empty());
+    // Restore only the saved victim, not the cancelled spawn.
+    restore.await.unwrap();
+    assert!(sandbox.children().by_name("cancelled").is_none());
+    assert!(!sandbox.children()["victim"].completed());
+}
+
+#[tokio::test]
+async fn lifecycle_waiters_wake_when_a_driver_releases_the_vm() {
+    // A normal driving entry must notify lifecycle waiters just like a lifecycle operation.
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::task::Context;
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let sandbox = builder()
+        .async_host_function("gate", |_| std::future::ready(Ok("done".into())))
+        .boot_commands()
+        .unwrap();
+    let victim = sandbox
+        .command("/mnt/bin/command")
+        .name("victim")
+        .args(["sleep", "60000", "victim"])
+        .spawn()
+        .await
+        .unwrap();
+    let children = sandbox.children();
+    let mut caller = sandbox
+        .command("/mnt/bin/command")
+        .args(["host", "[]"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let (entered, receive) = mpsc::channel();
+    let release = Arc::new(Barrier::new(2));
+    let barrier = release.clone();
+    let entry = std::thread::spawn(move || {
+        on_next_entry(
+            move || {
+                entered.send(()).unwrap();
+                barrier.wait();
+            },
+            || {
+                assert!(caller.wait().now_or_never().is_none());
+            },
+        );
+        caller
+    });
+    receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    // These operations contend on the driving entry, not on another lifecycle operation.
+    let mut command = sandbox.command("/mnt/bin/command");
+    command.args(["sleep", "60000", "new"]);
+    let mut spawn = Box::pin(command.spawn());
+    let mut kill = Box::pin(children["victim"].kill());
+    let mut snapshot = Box::pin(sandbox.snapshot());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = futures::task::waker(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(spawn.as_mut().poll(&mut cx).is_pending());
+    assert!(kill.as_mut().poll(&mut cx).is_pending());
+    assert!(snapshot.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    // Releasing VM access must deliver a wake before any waiter is polled again.
+    release.wait();
+    let caller = entry.join().unwrap();
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    kill.await.unwrap();
+    let new_child = spawn.await.unwrap();
+    snapshot.await.unwrap();
+    assert_eq!(victim.try_wait().unwrap().unwrap().signal(), Some(9));
+    assert!(caller.wait_with_output().await.unwrap().status.success());
+    drop(new_child);
 }
 
 #[tokio::test]
@@ -1100,6 +1507,121 @@ async fn invalid_names_do_not_register_children_and_unnamed_children_remain_supp
 }
 
 #[tokio::test]
+async fn structured_command_and_distinct_streams() {
+    // Launch fields are literal values, not shell syntax; completed output remains collectible.
+    let sandbox = builder().boot_commands().unwrap();
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .args(["args", "a b", "", "quoted\"text"])
+        .env_clear()
+        .env("COMMAND_TEST", "one value")
+        .current_dir("/tmp")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    assert_eq!(child.try_wait().unwrap().unwrap().code(), Some(17));
+    assert!(sandbox.children().is_empty());
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(17));
+    assert_eq!(
+        out.stdout,
+        b"cwd=/tmp\nenv=one value\narg=a b\narg=\narg=quoted\"text\n"
+    );
+    assert_eq!(out.stderr, b"stderr\n");
+    assert!(sandbox.children().is_empty());
+    sandbox.restore(&snapshot).await.unwrap();
+    assert!(sandbox.children().is_empty());
+}
+
+#[tokio::test]
+async fn child_launch_metadata_survives_builder_reuse_and_snapshot_restore() {
+    // Launch metadata is frozen per execution, independent of later builder or listing edits.
+    let sandbox = builder()
+        .env("INHERITED", "original")
+        .env("OVERRIDE", "original")
+        .env("REMOVE", "original")
+        .boot_commands()
+        .unwrap();
+    let mut command = sandbox.command("/mnt/bin/command");
+    command
+        .args(["echo", "first", ""])
+        .stdin(Stdio::piped())
+        .env("OVERRIDE", "a=b")
+        .env_remove("REMOVE");
+    let first = command.spawn().await.unwrap();
+    let id = first.execution_id();
+    let info = sandbox.children().into_iter().last().unwrap();
+    assert_eq!(info.program, "/mnt/bin/command");
+    assert_eq!(info.args, ["echo", "first", ""]);
+    assert_eq!(info.cwd, None);
+    assert_eq!(info.env["INHERITED"], "original");
+    assert_eq!(info.env["OVERRIDE"], "a=b");
+    assert!(!info.env.contains_key("REMOVE"));
+    assert_eq!(info.stdio, [Stdio::Piped, Stdio::Null, Stdio::Null]);
+    first.park();
+    let snapshot = sandbox.snapshot().await.unwrap();
+
+    // Reuse the builder with different arguments, environment, and cwd.
+    let second = command
+        .arg("later")
+        .env_clear()
+        .env("OVERRIDE", "changed")
+        .current_dir("/tmp")
+        .spawn()
+        .await
+        .unwrap();
+    let second_info = sandbox.children().into_iter().last().unwrap();
+    assert_eq!(second_info.args, ["echo", "first", "", "later"]);
+    assert_eq!(second_info.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(
+        second_info.env,
+        [("OVERRIDE".to_owned(), "changed".to_owned())].into()
+    );
+    drop(second);
+
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .env("INHERITED", "different fork configuration")
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    // Neither builder reuse nor inspecting and mutating a listing rewrites launch data.
+    let mut edited = sandbox.children().into_iter().next().unwrap();
+    edited.args.clear();
+    edited.env.clear();
+    for source in [&sandbox, &fork] {
+        let child = source
+            .children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        let restored = source.children().into_iter().next().unwrap();
+        assert_eq!(restored.program, info.program);
+        assert_eq!(restored.args, info.args);
+        assert_eq!(restored.cwd, info.cwd);
+        assert_eq!(restored.env, info.env);
+        assert_eq!(restored.stdio, info.stdio);
+        child.park();
+    }
+    // In-place restoration must preserve the same launch metadata as a separate fork.
+    sandbox.restore(&snapshot).await.unwrap();
+    let restored = sandbox.children().into_iter().last().unwrap();
+    assert_eq!(restored.execution_id, id);
+    assert_eq!(restored.program, info.program);
+    assert_eq!(restored.args, info.args);
+    assert_eq!(restored.cwd, info.cwd);
+    assert_eq!(restored.env, info.env);
+    assert_eq!(restored.stdio, info.stdio);
+}
+
+#[tokio::test]
 async fn children_capture_stable_membership_with_live_flags_and_read_only_lookups() {
     // A listing freezes membership and lookup results while lifecycle flags remain live.
     let sandbox = builder().boot_commands().unwrap();
@@ -1164,6 +1686,148 @@ async fn children_capture_stable_membership_with_live_flags_and_read_only_lookup
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].args, ["sleep", "60000", "first"]);
     assert_eq!(entries[1].execution_id, second_id);
+}
+
+#[tokio::test]
+async fn listing_children_observes_lifecycle_and_restores_from_the_originating_sandbox() {
+    // Listing entries reacquire only their original executions, without polling host handlers.
+    use hyperlight_unikraft::Error;
+    use std::io::ErrorKind;
+
+    let gate = |_| -> std::future::Ready<Result<String, String>> {
+        panic!("listing and reacquiring children must not poll host calls");
+    };
+    let sandbox = builder()
+        .async_host_function("gate", gate)
+        .boot_commands()
+        .unwrap();
+    assert!(sandbox.children().is_empty());
+    let pending = sandbox
+        .command("/mnt/bin/command")
+        .args(["host", "[]"])
+        .spawn()
+        .await
+        .unwrap();
+    let pending_id = pending.execution_id();
+    let mut done = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "1", "done"])
+        .spawn()
+        .await
+        .unwrap();
+    let done_id = done.execution_id();
+    let before_completion = sandbox.children();
+    let done_info = before_completion.by_id(done_id).unwrap();
+    assert!(done.wait().await.unwrap().success());
+    let done_pid = done.id();
+    drop(done);
+
+    // Fresh listings omit completed children; older entries retain their observable status.
+    let entries = sandbox.children();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.execution_id)
+            .collect::<Vec<_>>(),
+        [pending_id]
+    );
+    let pending_info = &entries[0];
+    let by_id = entries.by_id(pending_id).unwrap();
+    assert_eq!(by_id.execution_id, pending_info.execution_id);
+    assert_eq!(by_id.program, pending_info.program);
+    assert_eq!(by_id.pid, pending_info.pid);
+    assert!(!by_id.parked() && !by_id.completed());
+    assert_eq!(pending_info.pid, pending.id());
+    let observer = pending_info.clone();
+    assert!(!pending_info.parked() && !pending_info.completed());
+    assert_eq!(done_info.pid, done_pid);
+    assert!(done_info.parked() && done_info.completed());
+    assert!(sandbox.children().by_id(done_id).is_none());
+    assert!(
+        matches!(pending_info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::AlreadyExists)
+    );
+
+    // Capture does not park a live handle; explicit parking updates all observers.
+    sandbox.snapshot().await.unwrap();
+    assert!(!pending_info.parked());
+    std::thread::spawn(move || pending.park()).join().unwrap();
+    assert!(pending_info.parked() && observer.parked());
+    assert!(by_id.parked());
+    assert!(sandbox.children().iter().all(|entry| entry.parked()));
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .async_host_function("gate", gate)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let mut pending = pending_info.restore().await.unwrap();
+    assert!(!pending_info.parked() && !observer.parked());
+    let mut fork_pending = fork
+        .children()
+        .by_id(pending_id)
+        .unwrap()
+        .restore()
+        .await
+        .unwrap();
+    // Killing the fork must not affect the original entry or its reacquired child.
+    fork_pending.kill().await.unwrap();
+    drop(fork_pending);
+    assert!(pending.try_wait().unwrap().is_none());
+    assert!(!pending_info.parked() && !pending_info.completed());
+    assert!(
+        matches!(pending_info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::AlreadyExists)
+    );
+    pending.kill().await.unwrap();
+    assert!(pending_info.completed() && observer.completed());
+    assert!(!pending_info.parked());
+    pending.park();
+    assert!(pending_info.parked() && observer.parked());
+    assert!(sandbox.children().by_id(pending_id).is_none());
+    assert!(
+        matches!(pending_info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::NotFound)
+    );
+    assert!(sandbox.children().is_empty());
+    assert!(matches!(done_info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::NotFound));
+    drop(sandbox);
+    assert!(done_info.parked() && done_info.completed());
+    assert!(matches!(done_info.restore().await, Err(Error::Wait(error))
+        if error.kind() == ErrorKind::NotFound));
+}
+
+#[tokio::test]
+async fn lifecycle_flags_belong_to_the_observed_snapshot_incarnation() {
+    // Reusing an execution ID after restore must not reconnect old handles or lifecycle flags.
+    let sandbox = builder().boot_commands().unwrap();
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "60000", "done"])
+        .spawn()
+        .await
+        .unwrap();
+    let info = sandbox.children().into_iter().last().unwrap();
+    child.park();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let mut child = info.restore().await.unwrap();
+    child.kill().await.unwrap();
+    assert!(info.completed());
+
+    // Keep the old handle while restoring an unfinished execution with the same ID.
+    sandbox.restore(&snapshot).await.unwrap();
+    let restored = sandbox.children().into_iter().last().unwrap();
+    assert!(restored.parked() && !restored.completed());
+    child.kill().await.unwrap();
+    assert!(!restored.completed());
+    assert_eq!(child.try_wait().unwrap().unwrap().signal(), Some(9));
+    child.park();
+    let mut child = restored.restore().await.unwrap();
+    assert!(!restored.parked());
+    assert!(info.parked() && info.completed());
+    child.kill().await.unwrap();
+    assert!(restored.completed());
 }
 
 #[tokio::test]
@@ -1414,6 +2078,334 @@ async fn parking_preserves_backpressured_output_and_invalidates_taken_pipes() {
 }
 
 #[tokio::test]
+async fn stdin_snapshot_batches_over_transport_limit_preserve_all_commands() {
+    // Multi-batch checkpointing must preserve each command's full input independently.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut children = Vec::new();
+    // Twenty full queues exceed one guest call's approximately 1 MiB capacity.
+    for i in 0..20u8 {
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .arg("echo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .await
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&vec![i; 64 * 1024])
+            .await
+            .unwrap();
+        if i % 2 == 0 {
+            child.stdin.as_mut().unwrap().close().await.unwrap();
+        }
+        children.push(child);
+    }
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let restored = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    // Both the untouched originals and their copies must receive one complete input each.
+    for (i, child) in children.into_iter().enumerate() {
+        let copy = restored.children()[child.execution_id()]
+            .restore()
+            .await
+            .unwrap();
+        for child in [child, copy] {
+            let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, vec![i as u8; 64 * 1024]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stdin_snapshot_commits_eof_only_after_previously_checkpointed_bytes() {
+    // A later EOF-only checkpoint must follow bytes already moved into the guest.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"before")
+        .await
+        .unwrap();
+    sandbox.snapshot().await.unwrap();
+    child.stdin.as_mut().unwrap().close().await.unwrap();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let restored = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let mut copy = restored.children()[child.execution_id()]
+        .restore()
+        .await
+        .unwrap();
+    // Keep the new writer alive: EOF must come from the snapshot, not its drop.
+    let _stdin = copy.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(5), copy.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"before");
+}
+
+#[tokio::test]
+async fn checkpointed_stdin_wakes_guest_epoll_and_preserves_short_vectored_reads() {
+    // Restored input must satisfy an existing guest readiness wait, not require a new write.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .arg("stdio-poll")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let mut ready = [0; 6];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .await
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"abcdefghijk")
+        .await
+        .unwrap();
+    child.stdin.as_mut().unwrap().close().await.unwrap();
+    let id = child.execution_id();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let restored = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    for child in [child, restored.children()[id].restore().await.unwrap()] {
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"abcdefghijk");
+    }
+}
+
+#[tokio::test]
+async fn snapshot_keeps_taken_pipes_usable_and_forks_buffered_input() {
+    // Capture leaves the original writer valid, but later writes must not appear in the fork.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"before\n").await.unwrap();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    stdin.write_all(b"after\n").await.unwrap();
+    drop(stdin);
+    let original = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(original.status.success());
+    assert_eq!(original.stdout, b"before\nafter\n");
+
+    // The fork receives only input present at capture, not later writes through the old pipe.
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert!(fork.children()[0].parked());
+    let copy = tokio::time::timeout(
+        Duration::from_secs(5),
+        fork.children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(copy.status.success());
+    assert_eq!(copy.stdout, b"before\n");
+}
+
+#[tokio::test]
+async fn snapshot_of_unparked_backpressure_keeps_host_output_only_in_original() {
+    // A live capture excludes already-forwarded output without losing pending guest writes.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .arg("large")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let mut stdout = child.stdout.take().unwrap();
+    for _ in 0..40 {
+        assert!(child.wait().now_or_never().is_none());
+    }
+    let mut first = [0];
+    stdout.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, [b'x']);
+    assert!(child.wait().now_or_never().is_none());
+    let snapshot = sandbox.snapshot().await.unwrap();
+    assert!(!sandbox.children()[0].parked());
+    // Account separately for bytes already on the host and those still pending in the guest.
+    let buffered_stdout = drain_buffered(&mut stdout).await;
+    let buffered_stderr = drain_buffered(child.stderr.as_mut().unwrap()).await;
+    assert!(!buffered_stdout.is_empty());
+    assert!(!buffered_stderr.is_empty());
+    child.stdout = Some(stdout);
+    let original = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(original.status.success());
+    assert_eq!(
+        [buffered_stdout, original.stdout.clone()].concat(),
+        vec![b'x'; 80 * 4096 - 1]
+    );
+    assert_eq!(
+        [buffered_stderr, original.stderr.clone()].concat(),
+        vec![b'x'; 80 * 4096]
+    );
+    // The fork should emit only the remainder, not bytes drained from the original's buffers.
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let copy = tokio::time::timeout(
+        Duration::from_secs(5),
+        fork.children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(copy.status.success());
+    assert_eq!(copy.stdout, original.stdout);
+    assert_eq!(copy.stderr, original.stderr);
+}
+
+#[tokio::test]
+async fn parking_closes_host_connections_without_entering_the_vm() {
+    // Capture leaves a live socket alone; parking and restored copies must reset it.
+    use tokio::io::AsyncRead as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let sandbox = builder()
+        .network(hyperlight_unikraft::NetworkPolicy::AllowAll)
+        .boot_commands()
+        .unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .args(["park-socket", &port])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let mut output = child.stdout.take().unwrap();
+    let mut ready = [0; 6];
+    read_while_running(&mut child, &mut output, &mut ready).await;
+    assert_eq!(&ready, b"ready\n");
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let mut probe = [0];
+    let mut buffer = tokio::io::ReadBuf::new(&mut probe);
+    assert!(
+        futures::future::poll_fn(|cx| std::pin::Pin::new(&mut socket).poll_read(cx, &mut buffer))
+            .now_or_never()
+            .is_none(),
+        "taking a snapshot must not close the original connection"
+    );
+    // Unlike capture, parking must close the peer connection before the next VM entry.
+    child.park();
+    let mut byte = [0];
+    let mut buffer = tokio::io::ReadBuf::new(&mut byte);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| std::pin::Pin::new(&mut socket).poll_read(cx, &mut buffer)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(buffer.filled().is_empty());
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .network(hyperlight_unikraft::NetworkPolicy::AllowAll)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let child = sandbox
+        .children()
+        .by_id(id)
+        .unwrap()
+        .restore()
+        .await
+        .unwrap();
+    drop(output);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"closed\n");
+    // A separately restored VM must likewise observe that its old socket is gone.
+    let fork_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        fork.children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(fork_output.status.success());
+    assert_eq!(fork_output.stdout, b"closed\n");
+}
+
+#[tokio::test]
 async fn parking_releases_a_listener_and_restores_it_on_first_drive() {
     // Reacquiring a handle must not bind its listener until the command is actually driven.
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1602,6 +2594,37 @@ async fn child_info_can_kill_while_its_host_future_is_being_polled() {
     assert!(sandbox.children().is_empty());
 }
 
+#[tokio::test]
+async fn child_info_kill_never_targets_a_replacement_execution() {
+    // Stale listing entries must not kill a restored execution that happens to reuse its ID.
+    use hyperlight_unikraft::Error;
+
+    let sandbox = builder().boot_commands().unwrap();
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .name("worker")
+        .args(["sleep", "60000", "worker"])
+        .spawn()
+        .await
+        .unwrap();
+    child.park();
+    let old = sandbox.children();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    sandbox.restore(&snapshot).await.unwrap();
+    assert!(matches!(old["worker"].kill().await, Err(Error::Wait(error))
+        if error.kind() == std::io::ErrorKind::NotFound));
+    let current = sandbox.children();
+    assert!(!current["worker"].completed());
+    current["worker"].kill().await.unwrap();
+    sandbox.restore(&snapshot).await.unwrap();
+    // A completed stale entry is a successful no-op, not a kill of the next incarnation.
+    current["worker"].kill().await.unwrap();
+    assert!(!sandbox.children()["worker"].completed());
+    drop(sandbox);
+    old["worker"].kill().await.unwrap();
+    current["worker"].kill().await.unwrap();
+}
+
 #[test]
 fn parked_child_can_be_restored_and_killed_without_a_runtime() {
     // Reacquisition and kill are control operations, not implicit drivers of pending host work.
@@ -1634,6 +2657,311 @@ fn parked_child_can_be_restored_and_killed_without_a_runtime() {
     }
     .now_or_never()
     .expect("uncontended lifecycle operations need no runtime");
+}
+
+#[tokio::test]
+async fn restoring_a_parked_timer_does_not_restart_its_duration() {
+    // Time spent parked counts toward the original deadline, including in a snapshot fork.
+    let sandbox = builder().boot_commands().unwrap();
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep-tree", "200"])
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    child.park();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    // Expire the original deadline while neither copy is being driven.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for restored in [&sandbox, &fork] {
+        let mut child = restored
+            .children()
+            .by_id(id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = child.wait().now_or_never();
+        assert!(child.try_wait().unwrap().unwrap().success());
+    }
+}
+
+#[tokio::test]
+async fn snapshots_restore_parked_streams_but_exclude_completed_children() {
+    // Restore replaces live command state, but completed handles retain their independent results.
+    let sandbox = builder().boot_commands().unwrap();
+    let mut echo = sandbox
+        .command("/mnt/bin/command")
+        .arg("echo")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let echo_id = echo.execution_id();
+    sandbox.snapshot().await.unwrap();
+    let mut old_stdin = echo.stdin.take().unwrap();
+    old_stdin.write_all(b"retained input\n").await.unwrap();
+    let mut done = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "0", "retained output"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let done_id = done.execution_id();
+    assert!(done.wait().await.unwrap().success());
+    let snapshot = sandbox.snapshot().await.unwrap();
+    assert!(sandbox.children().iter().all(|info| !info.parked()));
+    echo.park();
+
+    let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+        .mount(Mount::ro(common::require_bins("c"), "/mnt/bin"))
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert_eq!(
+        fork.children()
+            .into_iter()
+            .filter(|info| info.parked())
+            .map(|info| info.execution_id)
+            .collect::<Vec<_>>(),
+        [echo_id]
+    );
+    let active = sandbox
+        .children()
+        .by_id(echo_id)
+        .unwrap()
+        .restore()
+        .await
+        .unwrap();
+    // A driving handle blocks replacement; parking it permits subsequent restoration.
+    assert!(sandbox.restore(&snapshot).await.is_err());
+    active.park();
+    for restored in [&fork, &sandbox] {
+        let echo = restored
+            .children()
+            .by_id(echo_id)
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        assert!(restored.children().by_id(done_id).is_none());
+        let echo = tokio::time::timeout(Duration::from_secs(5), echo.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echo.stdout, b"retained input\n");
+        assert!(echo.status.success());
+    }
+
+    // Advance the ID allocator beyond capture before replacing the current guest state.
+    let later = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "0", "later"])
+        .spawn()
+        .await
+        .unwrap();
+    let later_id = later.execution_id();
+    drop(later);
+    sandbox.restore(&snapshot).await.unwrap();
+    assert_eq!(
+        sandbox
+            .children()
+            .into_iter()
+            .filter(|info| info.parked())
+            .map(|info| info.execution_id)
+            .collect::<Vec<_>>(),
+        [echo_id]
+    );
+    assert!(sandbox.children().by_id(done_id).is_none());
+    // Completed handles keep their old output even though the VM has been replaced.
+    let done = done.wait_with_output().await.unwrap();
+    assert!(done.status.success());
+    assert_eq!(done.stdout, b"retained output\n");
+    assert!(sandbox.children().by_id(later_id).is_none());
+    assert!(old_stdin.write_all(b"stale").await.is_err());
+    drop(old_stdin);
+    let echo = sandbox
+        .children()
+        .by_id(echo_id)
+        .unwrap()
+        .restore()
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(echo.stdout, b"retained input\n");
+    // Replacement must not roll the allocator back and reuse an ID issued after capture.
+    let fresh = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "0", "fresh"])
+        .spawn()
+        .await
+        .unwrap();
+    assert!(fresh.execution_id() > later_id);
+}
+
+#[tokio::test]
+async fn snapshot_forks_interrupt_pending_calls_without_starting_handlers_at_boot() {
+    // Forks retry unfinished host work lazily; capture must leave the original future intact.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let original_count = Arc::new(AtomicUsize::new(0));
+    let called = original_count.clone();
+    let (sender, receiver) = futures::channel::oneshot::channel::<String>();
+    let receiver = Mutex::new(Some(receiver));
+    let sandbox = builder()
+        .async_host_function("gate", move |_| {
+            called.fetch_add(1, Ordering::SeqCst);
+            let receiver = receiver.lock().unwrap().take().unwrap();
+            async move { receiver.await.map_err(|error| error.to_string()) }
+        })
+        .boot_commands()
+        .unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .args(["host", "[]"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    assert!(child.wait().now_or_never().is_none());
+    assert_eq!(original_count.load(Ordering::SeqCst), 1);
+    let snapshot = sandbox.snapshot().await.unwrap();
+    assert!(!sender.is_canceled());
+    assert!(!sandbox.children()[0].parked());
+    assert_eq!(original_count.load(Ordering::SeqCst), 1);
+    // Each fork starts parked and invokes its replacement handler only when explicitly driven.
+    for _ in 0..2 {
+        let count = Arc::new(AtomicUsize::new(0));
+        let called = count.clone();
+        let fork = SandboxBuilder::from_command_snapshot(&snapshot)
+            .async_host_function("gate", move |_| {
+                called.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok("fork".into()))
+            })
+            .echo_output(false)
+            .boot_commands()
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let child = fork.children().by_id(id).unwrap().restore().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"interrupted\nfork");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+    // The original still awaits its first response, without an interruption or duplicate call.
+    sender.send("original".into()).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"original");
+    assert_eq!(original_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn snapshot_and_child_restoration_wait_for_an_active_poll() {
+    // Capture and reacquisition wait for a busy call engine without blocking unrelated VM work.
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::task::Context;
+    let (entered, receive) = mpsc::channel();
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let release = barrier.clone();
+    let count = Arc::new(AtomicUsize::new(0));
+    let called = count.clone();
+    let sandbox = builder()
+        .async_host_function("gate", move |_| {
+            if called.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.send(()).unwrap();
+                barrier.wait();
+            }
+            std::future::ready(Ok("completed".into()))
+        })
+        .boot_commands()
+        .unwrap();
+    let mut child = sandbox
+        .command("/mnt/bin/command")
+        .args(["host-echo", "[]"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let _stdin = child.stdin.take().unwrap();
+    let poller = std::thread::spawn(move || {
+        let result = child.wait().now_or_never();
+        (child, result)
+    });
+    receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(sandbox.snapshot().now_or_never().is_none());
+    let children = sandbox.children();
+    let mut snapshot = Box::pin(sandbox.snapshot());
+    let mut restore = Box::pin(children[id].restore());
+    // The blocked host poll owns its call engine, not the VM needed by this unrelated child.
+    let mut other = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "0", "other"])
+        .spawn()
+        .await
+        .unwrap();
+    assert!(other.wait().now_or_never().unwrap().unwrap().success());
+    drop(other);
+    let wakes = Arc::new(WakeCount::default());
+    let waker = futures::task::waker(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(snapshot.as_mut().poll(&mut cx).is_pending());
+    assert!(restore.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "contention must not busy-wake"
+    );
+    // Releasing the call engine wakes both waiters, but does not surrender the child handle.
+    release.wait();
+    let (child, result) = poller.join().unwrap();
+    assert!(result.is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    snapshot.await.unwrap();
+    assert!(
+        matches!(restore.await, Err(hyperlight_unikraft::Error::Wait(error))
+        if error.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    child.park();
+    let mut child = sandbox
+        .children()
+        .by_id(id)
+        .unwrap()
+        .restore()
+        .await
+        .unwrap();
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -1811,6 +3139,68 @@ async fn command_only_boot_ignores_entry_and_survives_empty_intervals() {
         assert_eq!(child.wait().await.unwrap().signal(), Some(9));
         assert!(sandbox.children().is_empty());
     }
+}
+
+#[tokio::test]
+async fn command_only_boot_restores_parked_commands_and_empty_snapshots() {
+    // Command-only boot must support both pending work and snapshots of an idle service.
+    let sandbox = builder().boot_commands().unwrap();
+    let child = sandbox
+        .command("/mnt/bin/command")
+        .args(["sleep", "10", "restored"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .await
+        .unwrap();
+    let id = child.execution_id();
+    let snapshot = sandbox.snapshot().await.unwrap();
+    let restored = SandboxBuilder::from_command_snapshot(&snapshot)
+        .entry("/also/ignored")
+        .mount(Mount::ro(common::require_bins("c"), "/mnt/bin"))
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    let output = restored.children()[id]
+        .restore()
+        .await
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"restored\n");
+    // Capture again after completion: an empty restored service must still accept new work.
+    let empty = restored.snapshot().await.unwrap();
+    let restored = SandboxBuilder::from_command_snapshot(&empty)
+        .mount(Mount::ro(common::require_bins("c"), "/mnt/bin"))
+        .echo_output(false)
+        .boot_commands()
+        .unwrap();
+    assert!(restored.children().is_empty());
+    assert!(
+        restored
+            .command("/mnt/bin/command")
+            .args(["sleep", "0", ""])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn command_only_boot_rejects_snapshots_with_a_boot_process() {
+    // An app snapshot must be rejected before attempting command-only guest entry.
+    let mut sandbox = builder().boot().unwrap();
+    let snapshot = sandbox.snapshot().unwrap();
+    let result = SandboxBuilder::from_snapshot(snapshot)
+        .on_interrupt_handle(|_| panic!("must reject before entering the guest"))
+        .boot_commands();
+    assert!(matches!(
+        result,
+        Err(hyperlight_unikraft::Error::Wait(error))
+            if error.kind() == std::io::ErrorKind::InvalidInput
+    ));
 }
 
 #[tokio::test]

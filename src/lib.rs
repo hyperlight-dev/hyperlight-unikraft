@@ -2591,6 +2591,10 @@ pub struct SandboxBuilder<Mode = AppSandbox> {
     /// booting a fresh guest; `kernel`/`initrd`/`entry`/`scratch_mb` are
     /// then an error (the snapshot carries them).
     snapshot: Option<Arc<Snapshot>>,
+    #[cfg(feature = "command")]
+    snapshot_files: Vec<Arc<tempfile::TempDir>>,
+    #[cfg(feature = "command")]
+    command_state: Option<command::execution::ExecutionSnapshot>,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
@@ -2606,11 +2610,21 @@ pub struct SandboxBuilder<Mode = AppSandbox> {
     on_interrupt_handle: Option<InterruptHandleHook>,
 }
 
+/// A builder that restores a command snapshot without exposing an [`AppSandbox`].
+///
+/// Created by [`SandboxBuilder::from_command_snapshot`]. It supports the same
+/// configuration methods, but finishes only with
+/// [`boot_commands`](Self::boot_commands), not `boot`.
+#[cfg(feature = "command")]
+pub type CommandSandboxBuilder = SandboxBuilder<command::CommandSandbox>;
+
 // A builder is made on one thread and booted on another, or shared before
 // the boot.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     let _ = send_sync::<SandboxBuilder>;
+    #[cfg(feature = "command")]
+    let _ = send_sync::<CommandSandboxBuilder>;
 };
 
 impl<Mode> SandboxBuilder<Mode> {
@@ -2623,6 +2637,10 @@ impl<Mode> SandboxBuilder<Mode> {
             entry: None,
             scratch_mb: None,
             snapshot: None,
+            #[cfg(feature = "command")]
+            snapshot_files: Vec::new(),
+            #[cfg(feature = "command")]
+            command_state: None,
             mounts: Vec::new(),
             network: None,
             listen_ports: None,
@@ -2688,6 +2706,31 @@ impl SandboxBuilder {
         Self {
             snapshot: Some(snapshot),
             ..Self::empty()
+        }
+    }
+
+    /// Restore a command sandbox, including its parked executions and pending
+    /// stdin, but not output already delivered to host pipes.
+    /// Configure host functions, mounts and network policy, then call
+    /// [`CommandSandboxBuilder::boot_commands`].
+    /// No command is driven until its child handle is reacquired and polled.
+    ///
+    /// The returned builder cannot expose an app sandbox, whose snapshot API
+    /// would omit the command metadata:
+    ///
+    /// ```compile_fail
+    /// use hyperlight_unikraft::{SandboxBuilder, command::CommandSnapshot};
+    /// fn restore(snapshot: &CommandSnapshot) {
+    ///     let app = SandboxBuilder::from_command_snapshot(snapshot).boot();
+    /// }
+    /// ```
+    #[cfg(feature = "command")]
+    pub fn from_command_snapshot(snapshot: &command::CommandSnapshot) -> CommandSandboxBuilder {
+        SandboxBuilder {
+            snapshot: Some(snapshot.guest.clone()),
+            snapshot_files: snapshot.files.clone(),
+            command_state: Some(snapshot.executions.clone()),
+            ..SandboxBuilder::empty()
         }
     }
 
@@ -3019,9 +3062,18 @@ impl<Mode> SandboxBuilder<Mode> {
     /// run when explicitly spawned as commands. The sandbox stays alive with
     /// no commands, including after its last command exits. No executor is
     /// needed for this boot.
+    ///
+    /// Restores command snapshots supplied by
+    /// [`SandboxBuilder::from_command_snapshot`]. App snapshots are rejected
+    /// before entering the guest; restore them with [`SandboxBuilder::boot`].
     #[cfg(feature = "command")]
     pub fn boot_commands(mut self) -> Result<command::CommandSandbox> {
-        if self.snapshot.is_some() {
+        if self.snapshot.is_some()
+            && !self
+                .command_state
+                .as_ref()
+                .is_some_and(|state| state.command_only)
+        {
             return Err(Error::Wait(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "boot_commands requires a fresh boot or a command-only command snapshot; \
@@ -3041,6 +3093,10 @@ impl<Mode> SandboxBuilder<Mode> {
             entry,
             scratch_mb,
             snapshot,
+            #[cfg(feature = "command")]
+            snapshot_files,
+            #[cfg(feature = "command")]
+            command_state,
             mounts,
             network,
             listen_ports,
@@ -3216,7 +3272,15 @@ impl<Mode> SandboxBuilder<Mode> {
             pending: None,
             clean_scratch_bytes: 0,
             async_poisoned: false,
+            #[cfg(feature = "command")]
+            snapshot_files,
         };
+        #[cfg(feature = "command")]
+        if let Some(state) = command_state {
+            app.config
+                .executions
+                .restore(&state, &app.config.async_inbox, app.config.net.as_ref());
+        }
         if restored {
             // Put the image right for this host before anyone can observe
             // it: the kernel reseeds its CSPRNG and re-establishes the
@@ -3358,6 +3422,8 @@ pub struct AppSandbox {
     clean_scratch_bytes: u64,
     async_calls: async_calls::PendingCalls,
     async_poisoned: bool,
+    #[cfg(feature = "command")]
+    snapshot_files: Vec<Arc<tempfile::TempDir>>,
 }
 
 struct AsyncDriveDropGuard<'a> {
@@ -3752,6 +3818,13 @@ impl AppSandbox {
         let snapshot = self.sandbox.snapshot()?;
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    #[cfg(feature = "command")]
+    pub(crate) fn checkpoint_command_inputs(&mut self, batch: Vec<u8>) -> Result<()> {
+        self.check_snapshot()?;
+        self.sandbox.call::<()>("CommandCheckpoint", (batch,))?;
+        Ok(())
     }
 
     fn check_snapshot(&self) -> Result<()> {

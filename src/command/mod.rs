@@ -284,6 +284,24 @@ impl ChildInfo {
     }
 }
 
+/// A whole-VM snapshot plus command metadata, streams and retained replies.
+///
+/// Contains no live host futures, sockets, timers or pipe handles. Restore in
+/// place with [`CommandSandbox::restore`] or boot a separate sandbox with
+/// [`crate::SandboxBuilder::from_command_snapshot`]. Host functions, mounts and
+/// networking policy must be supplied again when booting a separate sandbox.
+/// Pending stdin is retained; output already in host pipes belongs to the
+/// original readers and is not included.
+/// Stdin and retained reply bytes reside in the guest snapshot; only bookkeeping
+/// and command metadata remain outside it.
+#[derive(Clone)]
+pub struct CommandSnapshot {
+    pub(crate) guest: Arc<crate::Snapshot>,
+    pub(crate) executions: execution::ExecutionSnapshot,
+    // Drop private blob links only after all mapped guest state is released.
+    pub(crate) files: Vec<Arc<tempfile::TempDir>>,
+}
+
 /// Owns the shared VM and execution registry, with separate VM and lifecycle gates.
 ///
 /// Child drivers borrow it only for an active operation; embedder futures are
@@ -447,6 +465,79 @@ impl CommandSandbox {
             sandbox: Mutex::new(sandbox),
             state: Arc::default(),
         })))
+    }
+
+    /// Capture every command and the shared guest VM without driving it.
+    ///
+    /// Children may be parked or have driving handles. Original handles, pipes,
+    /// sockets and pending host calls are unchanged. Restored copies start parked;
+    /// unfinished calls there are interrupted when driven. Completed data replies
+    /// are retained, but replies tied to reset sockets are not.
+    /// Host-buffered stdout/stderr is excluded: restored output buffers start
+    /// empty. Pending stdin, stream configuration, closure state and cumulative
+    /// loss counters are preserved. Original readers keep their buffered output.
+    /// A kernel-only checkpoint moves pending stdin into its preallocated guest
+    /// queue and retained replies into the waiting threads' usual reply buffers,
+    /// without scheduling commands, polling host futures or freeing stdin capacity.
+    /// It uses one guest call when the batch fits, bounded batches otherwise,
+    /// and no guest call when no input, EOF or retained replies need committing.
+    /// Waits until concurrent VM entries, child polls and handle/pipe operations
+    /// permit a consistent capture, without driving command futures.
+    pub async fn snapshot(&self) -> Result<CommandSnapshot> {
+        Coordinator::retry(&Arc::downgrade(&self.0), |_, attempt| {
+            let _transition = self.0.transition(attempt)?;
+            self.0.failure()?;
+            let (result, files) = {
+                let mut sandbox = self.0.try_sandbox(attempt)?;
+                let inbox = sandbox.config.async_inbox.clone();
+                attempt.watch(&self.0.state.activity);
+                let result = self.0.executions.snapshot(&inbox, &mut sandbox);
+                (result, sandbox.snapshot_files.clone())
+            };
+            // Polls that encountered our locks must get another chance to run.
+            for execution in self.0.executions.list() {
+                execution.pipes[0].notify();
+                execution.wake.notify();
+            }
+            let (executions, guest) = result?;
+            Ok(CommandSnapshot {
+                guest,
+                executions,
+                files,
+            })
+        })
+        .await
+    }
+
+    /// Replace the guest and command state with a snapshot. All commands restore
+    /// parked; use their saved execution IDs to reacquire handles.
+    ///
+    /// All unfinished children must be parked or dropped first. Completed handles
+    /// retain their status and buffered output independently of the restored state.
+    /// Previously parked pipe handles remain invalid.
+    /// Waits for in-flight operations before replacing the current state.
+    pub async fn restore(&self, snapshot: &CommandSnapshot) -> Result<()> {
+        Coordinator::retry(&Arc::downgrade(&self.0), |_, attempt| {
+            let _transition = self.0.transition(attempt)?;
+            let inbox = self.0.try_sandbox(attempt)?.config.async_inbox.clone();
+            attempt.watch(&self.0.state.activity);
+            self.0.executions.prepare_restore()?;
+            let mut sandbox = self.0.try_sandbox(attempt)?;
+            self.0
+                .executions
+                .restore(&snapshot.executions, &inbox, sandbox.config.net.as_ref());
+            let previous_files =
+                std::mem::replace(&mut sandbox.snapshot_files, snapshot.files.clone());
+            let result = sandbox.restore(snapshot.guest.clone());
+            if result.is_err() {
+                // A failed restore may still leave old guest mappings alive.
+                sandbox.snapshot_files.extend(previous_files);
+            }
+            self.0.executions.negotiate(&inbox);
+            *self.0.state.failure.lock().unwrap() = result.as_ref().err().map(ToString::to_string);
+            result
+        })
+        .await
     }
 
     /// Observe all retained commands in execution-ID order without driving them.
@@ -1110,6 +1201,7 @@ impl Coordinator {
             return Poll::Pending;
         }
         let wake = match polled {
+            // Checkpointed replies can unblock guest threads without a new host completion.
             Poll::Pending if checkpoint_ready => async_calls::Wake::Timer,
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
