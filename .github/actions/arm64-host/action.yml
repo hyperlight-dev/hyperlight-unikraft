@@ -30,6 +30,19 @@ runs:
 
     # Self-hosted runners come without a Rust toolchain: install the one
     # rust-toolchain.toml pins, as hyperlight's jobs do.
+    # The Linux runner is a VM on Apple silicon, so its guests run under
+    # nested virtualization, where each fault on a guest's first touch of a
+    # page costs most of a millisecond.  With the runner's own memory in huge
+    # pages a guest's faults are several times cheaper (#288): the
+    # http-express demo answers in 40 s rather than 160 s.
+    - name: Huge pages for guest memory
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        f=/sys/kernel/mm/transparent_hugepage/enabled
+        echo always | sudo -n tee "$f" > /dev/null || echo "::warning::Could not turn huge pages on; guests will be slow"
+        cat "$f"
+
     - name: Rust toolchain version
       id: rust
       shell: bash
