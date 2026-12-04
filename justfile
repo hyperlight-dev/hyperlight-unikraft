@@ -810,6 +810,7 @@ build-test-bins:
     for src in hello goodbye env_vars status; do
         gcc -O2 -Wall -static-pie -fPIE -o "$bins/c/$src" "{{examples_dir}}/c/$src.c"
     done
+    gcc -O2 -Wall -static-pie -fPIE -pthread -o "$bins/c/command" "{{examples_dir}}/c/command.c"
     g++ -O2 -Wall -static-pie -fPIE -o "$bins/c/hello_cpp" "{{examples_dir}}/c/hello_cpp.cpp"
     # The images run below are the ones the drivers build FROM, read from
     # their Dockerfiles so both stay on the same digest.
