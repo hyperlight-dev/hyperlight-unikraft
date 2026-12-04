@@ -131,13 +131,15 @@ pub(crate) struct HaltReport<'a> {
     pub result: &'a [u8],
     pub batch: &'a [u8],
     pub ids: Vec<u64>,
+    pub execution: u64,
+    pub events: &'a [u8],
 }
 
 impl<'a> HaltReport<'a> {
     pub fn decode(mut bytes: &'a [u8]) -> anyhow::Result<Self> {
         anyhow::ensure!(bytes.len() <= crate::HOST_CALL_MAX, "halt report too large");
         anyhow::ensure!(
-            take_u32(&mut bytes)? == 1,
+            take_u32(&mut bytes)? == 2,
             "unsupported halt report version"
         );
         anyhow::ensure!(bytes.len() >= 8, "truncated halt deadline");
@@ -152,11 +154,17 @@ impl<'a> HaltReport<'a> {
         let result_len = take_u32(&mut bytes)?;
         let batch_len = take_u32(&mut bytes)?;
         let count = take_u32(&mut bytes)?;
+        anyhow::ensure!(bytes.len() >= 8, "truncated batch owner");
+        let execution = u64::from_le_bytes(bytes[..8].try_into()?);
+        bytes = &bytes[8..];
+        let events_len = take_u32(&mut bytes)?;
         anyhow::ensure!(
             count <= MAX_COUNT
+                && events_len <= MAX_COUNT * 24
+                && events_len.is_multiple_of(24)
                 && result_len <= bytes.len()
                 && batch_len <= bytes.len() - result_len
-                && bytes.len() - result_len - batch_len == count * 8,
+                && bytes.len() - result_len - batch_len == count * 8 + events_len,
             "invalid halt report lengths"
         );
         anyhow::ensure!(
@@ -164,7 +172,8 @@ impl<'a> HaltReport<'a> {
             "result without call completion"
         );
         let (result, rest) = bytes.split_at(result_len);
-        let (batch, ids) = rest.split_at(batch_len);
+        let (batch, rest) = rest.split_at(batch_len);
+        let (ids, events) = rest.split_at(count * 8);
         if batch.is_empty() {
             anyhow::ensure!(count == 0, "IDs without submissions");
         } else {
@@ -186,6 +195,8 @@ impl<'a> HaltReport<'a> {
             result,
             batch,
             ids,
+            execution,
+            events,
         })
     }
 }
@@ -293,16 +304,19 @@ mod tests {
     #[test]
     fn halt_report_validates_lengths_flags_and_submission_ids() {
         let payload = batch(vec![record("net_wait_async")], &[]);
-        let mut bytes = 1u32.to_le_bytes().to_vec();
+        let mut bytes = 2u32.to_le_bytes().to_vec();
         bytes.extend_from_slice(&123u64.to_le_bytes());
         bytes.extend_from_slice(&crate::YIELD_CALL_DONE.to_le_bytes());
         bytes.extend_from_slice(&7i32.to_le_bytes());
         bytes.extend_from_slice(&3u32.to_le_bytes());
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&42u64.to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
         bytes.extend_from_slice(b"abc");
         bytes.extend_from_slice(&payload);
         bytes.extend_from_slice(&(async_calls::GUEST_ID_BIT + 1).to_le_bytes());
+        bytes.extend_from_slice(&[0; 24]);
         let report = HaltReport::decode(&bytes).unwrap();
         assert_eq!(
             (report.ns, report.flags, report.status),
@@ -311,17 +325,21 @@ mod tests {
         assert_eq!(report.result, b"abc");
         assert_eq!(report.batch, payload);
         assert_eq!(report.ids, vec![async_calls::GUEST_ID_BIT + 1]);
+        assert_eq!(report.execution, 42);
+        assert_eq!(report.events, &[0; 24]);
         for end in 0..bytes.len() {
             assert!(HaltReport::decode(&bytes[..end]).is_err());
         }
         for (offset, value) in [
-            (0, 2),
+            (0, 1),
             (12, 0),
             (12, 3),
             (20, u32::MAX),
             (24, u32::MAX),
             (28, 0),
             (28, 65),
+            (40, 23),
+            (40, u32::MAX),
         ] {
             let mut bad = bytes.clone();
             bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
