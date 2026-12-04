@@ -757,8 +757,9 @@ def stdio_session(*args, mode="auto"):
     parameters = StdioServerParameters(
         command=sys.executable, args=["-m", "mcp_server_hyperlight", *args], env=dict(os.environ)
     )
-    # A transport rather than the parameters, which mcp's Client takes only from 2.3 on
-    return Client(stdio_client(parameters), read_timeout_seconds=600, mode=mode)
+    # A transport rather than the parameters, which mcp's Client takes only from 2.3 on.  The read timeout is
+    # past the real guest's start limit (HLUK_IMAGE_ARGS), so a slow first start ends as the server's error.
+    return Client(stdio_client(parameters), read_timeout_seconds=1200, mode=mode)
 
 
 class StdioTests:
@@ -883,7 +884,9 @@ class TestStdioLocalGuest(StdioTests):
 # The `hluk` to test and the image it runs: by default the one on PATH, with its release's `agent` image, and in CI the
 # repository's own build of both
 HLUK_PATH = os.getenv("HLUK_PATH") or shutil.which("hluk")
-HLUK_IMAGE_ARGS = []
+# Three times the default start limit: the first start saves the warm snapshot, which takes about four and a half
+# minutes of the default five on the nightly's Linux arm64 runner.
+HLUK_IMAGE_ARGS = ["--startup-timeout", "900"]
 if os.getenv("HLUK_INITRD"):
     HLUK_IMAGE_ARGS += ["--initrd", os.environ["HLUK_INITRD"]]
 if os.getenv("HLUK_SCRATCH_MB"):

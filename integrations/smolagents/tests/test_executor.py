@@ -1574,7 +1574,10 @@ class TestHyperlightExecutorLocalGuest(HyperlightGuestTests):
 # The `hluk` to test and the image it runs: by default the one on PATH, with its release's `agent` image, and in CI the
 # repository's own build of both
 HLUK_PATH = os.getenv("HLUK_PATH") or shutil.which("hluk")
-HLUK_IMAGE = {}
+# Three times the default start limit: the first start saves the warm snapshot, which takes about four and a half
+# minutes of the default five on the nightly's Linux arm64 runner, and a start that runs out saves none, so every test
+# after it starts cold again and runs out too.
+HLUK_IMAGE = {"startup_timeout": 900.0}
 if os.getenv("HLUK_INITRD"):
     HLUK_IMAGE["initrd"] = os.environ["HLUK_INITRD"]
 if os.getenv("HLUK_SCRATCH_MB"):
