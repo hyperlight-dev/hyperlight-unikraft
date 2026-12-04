@@ -73,6 +73,31 @@ fn cli_stderr_apart_from_stdout() {
     assert_eq!(String::from_utf8_lossy(&output.stderr), "to stderr\n");
 }
 
+/// `hluk run` writes the guest's bytes to its stdout and stderr as they
+/// are: bytes that are not UTF-8 get through unchanged, rather than as
+/// U+FFFD, and so does a character split between two writes, or one the
+/// guest leaves cut short at the end.
+#[test]
+fn cli_output_passes_bytes_through() {
+    let rootfs = require_rootfs("bash");
+    let bin = env!("CARGO_BIN_EXE_hluk");
+    let output = std::process::Command::new(bin)
+        .args([
+            "run",
+            "--initrd",
+            rootfs.to_str().unwrap(),
+            "--scratch-mb",
+            "256",
+            "--exec",
+            r"printf '\377\376x'; printf '\342\202'; printf '\254 \342'; printf '\377e' >&2",
+        ])
+        .output()
+        .expect("failed to run hluk");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"\xff\xfex\xe2\x82\xac \xe2");
+    assert_eq!(output.stderr, b"\xffe");
+}
+
 /// `--call` runs the workload, then calls a function it defined and
 /// prints the result; with no workload, only the call runs, and a failed
 /// call fails the run.

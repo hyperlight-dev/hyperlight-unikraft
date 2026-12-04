@@ -1205,6 +1205,12 @@ struct Console {
     /// character one leaves cut short is not joined to the other's next
     /// write.
     decoders: Mutex<[GuestOutput; 2]>,
+    /// Whether each stream's echo is its decoded text rather than its bytes
+    /// (standard output, standard error): only for a Windows console, which
+    /// takes nothing but UTF-8 (Rust's stdio refuses other bytes there), so
+    /// there bytes that are not UTF-8, and a character the guest leaves cut
+    /// short, read as U+FFFD, as in the captures.
+    echo_text: [bool; 2],
 }
 
 impl Console {
@@ -1217,30 +1223,70 @@ impl Console {
             output: Mutex::default(),
             stderr: Mutex::default(),
             decoders: Mutex::default(),
+            echo_text: [Stream::Out, Stream::Err].map(|stream| {
+                use std::io::IsTerminal;
+                echo && cfg!(windows)
+                    && match stream {
+                        Stream::Out => std::io::stdout().is_terminal(),
+                        Stream::Err => std::io::stderr().is_terminal(),
+                    }
+            }),
         }
     }
 
-    /// Take `bytes` written to `stream` in; returns the text they completed.
-    fn decode(&self, stream: Stream, bytes: Vec<u8>) -> String {
-        self.decoders.lock().unwrap()[stream as usize].push_owned(bytes)
+    /// Take `bytes` written to `stream` in: echo them, decode them as they
+    /// come (see [`GuestOutput`]), and capture the text.  Echoed before they
+    /// are decoded, so a failed echo (a closed pipe) leaves the decoder and
+    /// both captures as they were, unless the echo is the decoded text
+    /// ([`echo_text`](Self::echo_text)).
+    fn write(&self, stream: Stream, bytes: Vec<u8>) {
+        let echo_text = self.echo_text[stream as usize];
+        if !echo_text {
+            self.echo(stream, &bytes);
+        }
+        let text = self.decoders.lock().unwrap()[stream as usize].push_owned(bytes);
+        if echo_text {
+            self.echo(stream, text.as_bytes());
+        }
+        self.capture(stream, &text);
     }
 
-    /// Echo `text`, written to `stream`, to this process's stdout or stderr,
-    /// flushed, unless echo is off.  `print!`/`eprint!`, which a test
-    /// harness captures and which panic on a failed write, so
-    /// `hluk run | head -1` ends when its reader does.
-    fn emit(&self, stream: Stream, text: &str) {
-        if !self.echo || text.is_empty() {
+    /// Echo `bytes`, written to `stream`, to this process's stdout or
+    /// stderr as they are, flushed, unless echo is off.  [`write`](Self::write)
+    /// passes the guest's bytes, not their decoded text, but for a text echo
+    /// ([`echo_text`](Self::echo_text)): what a program writes need not be
+    /// UTF-8 (`gzip -c`, `tar c`, an image), and a character split between
+    /// two writes goes out whole once both have.  A failed write panics, as
+    /// `print!` does, so `hluk run | head -1` ends when its reader does.
+    /// A chunk that is UTF-8 on its own goes through `print!`/`eprint!`, so a
+    /// test harness still captures it; only one that is not is written as
+    /// bytes, past that capture: a test of such output runs the program, or
+    /// itself, in a child.  Either way the same bytes reach the fd.
+    fn echo(&self, stream: Stream, bytes: &[u8]) {
+        use std::io::Write;
+        if !self.echo || bytes.is_empty() {
             return;
         }
         match stream {
             Stream::Out => {
-                use std::io::Write;
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+                let mut out = std::io::stdout().lock();
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => {
+                        print!("{text}");
+                        out.flush()
+                    }
+                    Err(_) => out.write_all(bytes).and_then(|()| out.flush()),
+                }
+                .unwrap_or_else(|e| panic!("failed printing to stdout: {e}"));
             }
             // Unbuffered: nothing to flush.
-            Stream::Err => eprint!("{text}"),
+            Stream::Err => match std::str::from_utf8(bytes) {
+                Ok(text) => eprint!("{text}"),
+                Err(_) => std::io::stderr()
+                    .lock()
+                    .write_all(bytes)
+                    .unwrap_or_else(|e| panic!("failed printing to stderr: {e}")),
+            },
         }
     }
 
@@ -1254,11 +1300,14 @@ impl Console {
     }
 
     /// End the output: a character either stream left cut short reads as
-    /// U+FFFD, echoed and captured like the rest.
+    /// U+FFFD in the captures, and in a text echo
+    /// ([`echo_text`](Self::echo_text)); a byte echo already has its bytes.
     fn finish(&self) {
         for stream in [Stream::Out, Stream::Err] {
             let text = self.decoders.lock().unwrap()[stream as usize].finish();
-            self.emit(stream, &text);
+            if self.echo_text[stream as usize] {
+                self.echo(stream, text.as_bytes());
+            }
             self.capture(stream, &text);
         }
     }
@@ -1476,15 +1525,10 @@ impl GuestConfig {
         self.take_output().text
     }
 
-    /// The write host function for `stream`: the guest's bytes, decoded as
-    /// they come (see [`GuestOutput`]), to the host's stdout or stderr,
-    /// flushed, unless echo is off, and captured up to the limit — standard
-    /// error both with the rest and on its own.  Bytes, not a string: what a
-    /// program writes need not be UTF-8, and a write can end inside a
-    /// character.  It uses `print!`/`eprint!`, which a test harness captures
-    /// and which panic on a failed write, so `hluk run | head -1` ends when
-    /// its reader does.  The guest is told all of its bytes were written,
-    /// kept or not.
+    /// The write host function for `stream`: the guest's bytes, echoed and
+    /// captured up to the limit (see [`Console::write`]) — standard error
+    /// both with the rest and on its own.  The guest is told all of its
+    /// bytes were written, kept or not.
     fn write_host_function(
         &self,
         stream: Stream,
@@ -1494,12 +1538,8 @@ impl GuestConfig {
         let name = stream.host_function();
         move |bytes: Vec<u8>| {
             let _profile = prof.host(name);
-            // Captured after the echo, so a failed one (a closed pipe)
-            // leaves both captures as they were; the decoder has moved on.
             let written = bytes.len() as i32;
-            let text = console.decode(stream, bytes);
-            console.emit(stream, &text);
-            console.capture(stream, &text);
+            console.write(stream, bytes);
             Ok(written)
         }
     }

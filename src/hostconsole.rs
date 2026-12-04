@@ -62,9 +62,7 @@ impl OutputQueue {
                     },
                     || {
                         let written = bytes.len() as i32;
-                        let text = console.decode(stream, bytes);
-                        console.emit(stream, &text);
-                        console.capture(stream, &text);
+                        console.write(stream, bytes);
                         written
                     },
                 )
