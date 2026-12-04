@@ -270,39 +270,48 @@ impl Request {
                     )
                     .map_err(anyhow::Error::msg)
             }
-            Self::Read(len) => {
-                let slot = Arc::new(Mutex::new(None::<InputChunk>));
-                let ready = slot.clone();
-                let cancelled = slot.clone();
-                let profile = profile.clone();
-                inbox
-                    .lock()
-                    .unwrap()
-                    .submit_tracked_reply(
-                        async move {
-                            let chunk = input()?.read(len).await?;
-                            let reply = profile.time("batch ReadStdin", || {
-                                let mut reply = vec![crate::HOST_CALL_OK];
-                                reply.extend_from_slice(&(chunk.bytes.len() as i32).to_le_bytes());
-                                reply.extend_from_slice(&chunk.bytes);
-                                reply
-                            });
-                            *ready.lock().unwrap() = Some(chunk);
-                            Ok(reply)
-                        },
-                        move || {
-                            cancelled.lock().unwrap().take();
-                        },
-                        move || {
-                            if let Some(mut chunk) = slot.lock().unwrap().take() {
-                                chunk.bytes.clear();
-                            }
-                        },
-                    )
-                    .map_err(anyhow::Error::msg)
-            }
+            Self::Read(len) => submit_read(async move { input()?.read(len).await }, inbox, profile),
         }
     }
+}
+
+fn submit_read(
+    read: impl std::future::Future<Output = io::Result<InputChunk>> + Send + 'static,
+    inbox: &Arc<Mutex<async_calls::Inbox>>,
+    profile: &Arc<Profile>,
+) -> anyhow::Result<u64> {
+    let slot = Arc::new(Mutex::new(None::<InputChunk>));
+    let ready = slot.clone();
+    let cancelled = slot.clone();
+    let profile = profile.clone();
+    let mut inbox = inbox.lock().unwrap();
+    let id = inbox
+        .submit_tracked_reply(
+            async move {
+                let chunk = read.await?;
+                let reply = profile.time("batch ReadStdin", || {
+                    let mut reply = vec![crate::HOST_CALL_OK];
+                    reply.extend_from_slice(&(chunk.bytes.len() as i32).to_le_bytes());
+                    reply.extend_from_slice(&chunk.bytes);
+                    reply
+                });
+                *ready.lock().unwrap() = Some(chunk);
+                Ok(reply)
+            },
+            move || {
+                cancelled.lock().unwrap().take();
+            },
+            move || {
+                if let Some(mut chunk) = slot.lock().unwrap().take() {
+                    chunk.bytes.clear();
+                }
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    // Cancellation returns the input lease; a snapshot must not replay its bytes.
+    #[cfg(feature = "command")]
+    inbox.mark_resource_bound(id);
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -430,5 +439,42 @@ mod tests {
         next.bytes.clear();
         drop(next);
         assert!(input.read(4).await.unwrap().bytes.is_empty());
+    }
+
+    #[cfg(feature = "command")]
+    #[tokio::test]
+    async fn parked_console_reads_do_not_replay_returned_input() {
+        for delivered in [false, true] {
+            let input = Arc::new(Input::start(io::Cursor::new(b"abcdef".to_vec())).unwrap());
+            let reader = input.clone();
+            let mut engine = async_calls::PendingCalls::default();
+            engine.inbox.lock().unwrap().negotiated = true;
+            submit_read(
+                async move { reader.read(3).await },
+                &engine.inbox,
+                &Profile::new(),
+            )
+            .unwrap();
+            futures::future::poll_fn(|cx| engine.poll_batch(cx))
+                .await
+                .unwrap();
+            assert!(
+                async_calls::batch_records(&engine.snapshot_batch())
+                    .next()
+                    .is_none()
+            );
+            if delivered {
+                engine.delivered();
+            } else {
+                assert!(
+                    async_calls::batch_records(&engine.suspend())
+                        .next()
+                        .is_none()
+                );
+            }
+            let mut next = input.read(3).await.unwrap();
+            assert_eq!(next.bytes, if delivered { b"def" } else { b"abc" });
+            next.bytes.clear();
+        }
     }
 }

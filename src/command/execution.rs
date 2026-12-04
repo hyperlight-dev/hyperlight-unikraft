@@ -84,7 +84,7 @@ impl ArcWake for WakeSet {
 pub(crate) struct Execution {
     pub id: u64,
     pub command: CommandMetadata,
-    pub driving: Mutex<DrivingState>,
+    pub driving: super::NotifyingMutex<DrivingState>,
     pub needs_restore: AtomicBool,
     pub kill_requested: AtomicBool,
     pub failure: Mutex<Option<String>>,
@@ -121,6 +121,31 @@ pub(crate) struct DrivingState {
     pub streams: [bool; 3],
     pub resume: Option<Vec<u8>>,
     pub checkpoint_ready: bool,
+}
+
+/// Serializable registry state paired with a snapshot of the shared guest VM.
+///
+/// Preserves command images and allocation high-water marks, not live host resources.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExecutionSnapshot {
+    pub command_only: bool,
+    next: u64,
+    next_request: u64,
+    entries: Vec<ExecutionImage>,
+}
+
+/// Saved metadata, root status, and stream bookkeeping for one execution.
+///
+/// Stdin and retained reply bytes live in the guest image; host output is excluded.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ExecutionImage {
+    id: u64,
+    command: CommandMetadata,
+    done: bool,
+    failure: Option<String>,
+    process: ProcessState,
+    pipes: [PipeState; 3],
+    streams: [bool; 3],
 }
 
 /// Sandbox-wide command registry, ID allocator, and guest callback routing state.
@@ -210,6 +235,200 @@ impl Executions {
                 true
             }
         });
+    }
+
+    /// Require parked handles and finish deferred parking before replacing the registry.
+    ///
+    /// Active handles yield `InvalidInput`; a busy call engine yields `WouldBlock`
+    /// so the coordinator can retry after its driver releases it.
+    pub fn prepare_restore(&self) -> crate::Result<()> {
+        let entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        if entries
+            .iter()
+            .any(|entry| !entry.driving.lock().unwrap().parked.load(Ordering::Relaxed))
+        {
+            return Err(Error::Wait(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "park or drop all child handles before restore",
+            )));
+        }
+        for entry in entries {
+            let mut calls = match entry.calls.try_lock() {
+                Ok(calls) => calls,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(Error::Wait(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "a command poll is still parking",
+                    )));
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            };
+            entry.park(&mut calls);
+        }
+        Ok(())
+    }
+
+    /// Checkpoint stdin and retained replies, then capture the VM and command bookkeeping.
+    ///
+    /// The caller holds the VM and lifecycle locks. Holds every call engine and
+    /// driving gate through capture, returning `WouldBlock` rather than waiting
+    /// for an active driver or pipe operation. Does not drive guest commands.
+    pub(super) fn snapshot(
+        &self,
+        inbox: &Arc<Mutex<async_calls::Inbox>>,
+        sandbox: &mut crate::AppSandbox,
+        attempt: &mut super::Attempt<'_>,
+    ) -> crate::Result<(ExecutionSnapshot, Arc<crate::Snapshot>)> {
+        let entries = self.list();
+        let mut calls = Vec::with_capacity(entries.len());
+        let mut driving = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            attempt.watch(&entry.calls.available);
+            calls.push(match entry.calls.try_lock() {
+                Ok(calls) => calls,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(Error::Wait(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "a command is still being driven or parked",
+                    )));
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            });
+            attempt.acquired();
+            attempt.watch(&entry.driving.available);
+            driving.push(match entry.driving.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(Error::Wait(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "a command handle or pipe operation is in progress",
+                    )));
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            });
+            attempt.acquired();
+        }
+        for entry in &entries {
+            attempt.watch(&entry.wake);
+            if entry.kill_requested.load(Ordering::Relaxed) {
+                return Err(Error::Wait(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a dropped command is awaiting termination",
+                )));
+            }
+            attempt.acquired();
+        }
+        let retained: Vec<_> = calls
+            .iter()
+            .zip(&driving)
+            .map(|(calls, state)| {
+                state
+                    .resume
+                    .clone()
+                    .unwrap_or_else(|| calls.snapshot_batch())
+            })
+            .collect();
+        let mut replies: Vec<_> = retained
+            .iter()
+            .flat_map(|batch| async_calls::batch_records(batch))
+            .collect();
+        replies.sort_unstable_by_key(|(id, _)| *id);
+        checkpoint_inputs(&entries, &replies, |batch, ids| {
+            sandbox.checkpoint_command_inputs(batch)?;
+            for (calls, state) in calls.iter_mut().zip(&mut driving) {
+                if calls.checkpoint_delivered(ids) {
+                    state.checkpoint_ready = true;
+                }
+                if let Some(resume) = &mut state.resume {
+                    async_calls::acknowledge_batch(resume, ids);
+                }
+            }
+            Ok(())
+        })?;
+        let guest = sandbox.snapshot()?;
+        let mut images = Vec::with_capacity(entries.len());
+        for (entry, state) in entries.iter().zip(&driving) {
+            if !entry.pipes[0].state.lock().unwrap().bytes.is_empty() {
+                return Err(hyperlight_host::new_error!(
+                    "guest did not checkpoint all pending stdin"
+                )
+                .into());
+            }
+            if entry.kill_requested.load(Ordering::Relaxed) {
+                return Err(Error::Wait(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a dropped command is awaiting termination",
+                )));
+            }
+            images.push(ExecutionImage {
+                id: entry.id,
+                command: entry.command.clone(),
+                done: entry.done.load(Ordering::Relaxed),
+                failure: entry.failure.lock().unwrap().clone(),
+                process: entry.process.lock().unwrap().clone(),
+                pipes: std::array::from_fn(|i| {
+                    let pipe = entry.pipes[i].state.lock().unwrap();
+                    PipeState {
+                        // Input is in guest memory; output belongs to the reader.
+                        bytes: VecDeque::new(),
+                        guest_bytes: pipe.guest_bytes,
+                        guest_received: pipe.guest_received,
+                        guest_eof: pipe.guest_eof,
+                        eof: pipe.eof,
+                        closed: pipe.closed,
+                        mode: pipe.mode,
+                        dropped: pipe.dropped,
+                    }
+                }),
+                streams: state.streams,
+            });
+        }
+        let executions = ExecutionSnapshot {
+            command_only: self.command_only.load(Ordering::Relaxed),
+            next: *self.next.lock().unwrap(),
+            next_request: inbox.lock().unwrap().next_id(),
+            entries: images,
+        };
+        Ok((executions, guest))
+    }
+
+    /// Replace the registry with parked copies while preserving allocation high-water marks.
+    ///
+    /// Existing drivers must already be parked and quiescent. Restoring the guest
+    /// VM itself is the caller's responsibility; host resources are rebuilt lazily.
+    pub fn restore(
+        &self,
+        snapshot: &ExecutionSnapshot,
+        inbox: &Arc<Mutex<async_calls::Inbox>>,
+        net: Option<&Arc<hostnet::Net>>,
+    ) {
+        self.command_only
+            .store(snapshot.command_only, Ordering::Relaxed);
+        let mut entries = BTreeMap::new();
+        for image in &snapshot.entries {
+            let mut entry =
+                Execution::new(image.id, inbox, net, image.streams, image.command.clone());
+            entry.done.store(image.done, Ordering::Relaxed);
+            *entry.failure.get_mut().unwrap() = image.failure.clone();
+            *entry.process.get_mut().unwrap() = image.process.clone();
+            entry.pipes = std::array::from_fn(|i| {
+                Arc::new(Pipe {
+                    state: Mutex::new(image.pipes[i].clone()),
+                    ..Pipe::default()
+                })
+            });
+            let state = entry.driving.get_mut().unwrap();
+            state.parked.store(true, Ordering::Relaxed);
+            state.resume = Some(async_calls::empty_batch());
+            entry.needs_restore.store(true, Ordering::Relaxed);
+            entries.insert(image.id, Arc::new(entry));
+        }
+        *self.entries.lock().unwrap() = entries;
+        let mut next = self.next.lock().unwrap();
+        *next = (*next).max(snapshot.next);
+        inbox.lock().unwrap().restore_next_id(snapshot.next_request);
+        self.current.store(0, Ordering::Relaxed);
+        self.active.store(0, Ordering::Relaxed);
     }
 
     /// Copy the shared inbox's negotiated protocol settings into every execution inbox.
@@ -531,6 +750,85 @@ impl Executions {
 const PIPE_CAPACITY: usize = 64 * 1024;
 const IO_CHUNK: usize = 4096;
 
+fn checkpoint_inputs(
+    entries: &[Arc<Execution>],
+    replies: &[(u64, &[u8])],
+    mut send: impl FnMut(Vec<u8>, &[u64]) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let mut next = 0;
+    let mut reply_next = 0;
+    while next < entries.len() || reply_next < replies.len() {
+        // Envelope version and stdin length, followed by two versioned batches.
+        let mut batch = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        batch.extend(async_calls::empty_batch());
+        let mut committed = Vec::new();
+        while let Some(entry) = entries.get(next) {
+            let state = entry.pipes[0].state.lock().unwrap();
+            if state.closed
+                || state.mode == crate::command::Stdio::Null
+                || (state.bytes.is_empty() && (!state.eof || state.guest_eof))
+            {
+                next += 1;
+                continue;
+            }
+            if batch.len() + 24 + state.bytes.len() + 8 > async_calls::MAX_BATCH_BYTES {
+                if committed.is_empty() {
+                    return Err(hyperlight_host::new_error!(
+                        "stdin record exceeds checkpoint capacity"
+                    )
+                    .into());
+                }
+                break;
+            }
+            let received = state
+                .guest_received
+                .checked_add(state.bytes.len() as u64)
+                .ok_or_else(|| hyperlight_host::new_error!("stdin sequence exhausted"))?;
+            batch.extend(entry.id.to_le_bytes());
+            batch.extend(state.guest_received.to_le_bytes());
+            batch.extend((state.bytes.len() as u32).to_le_bytes());
+            batch.extend(u32::from(state.eof).to_le_bytes());
+            batch.extend(state.bytes.iter());
+            committed.push((entry, received, state.eof));
+            next += 1;
+        }
+        batch[12..16].copy_from_slice(&(committed.len() as u32).to_le_bytes());
+        let stdin_len = batch.len() - 8;
+        batch[4..8].copy_from_slice(&(stdin_len as u32).to_le_bytes());
+        let reply_offset = batch.len();
+        batch.extend(async_calls::empty_batch());
+        let mut ids = Vec::new();
+        while let Some(&(id, record)) = replies.get(reply_next) {
+            if batch.len() + record.len() > async_calls::MAX_BATCH_BYTES {
+                if committed.is_empty() && ids.is_empty() {
+                    return Err(
+                        hyperlight_host::new_error!("reply exceeds checkpoint capacity").into(),
+                    );
+                }
+                break;
+            }
+            batch.extend_from_slice(record);
+            ids.push(id);
+            reply_next += 1;
+        }
+        if committed.is_empty() && ids.is_empty() {
+            break;
+        }
+        batch[reply_offset + 4..reply_offset + 8]
+            .copy_from_slice(&(ids.len() as u32).to_le_bytes());
+        send(batch, &ids)?;
+        // Stream gates are held throughout; acknowledge only a successful batch.
+        for (entry, received, eof) in committed {
+            let mut state = entry.pipes[0].state.lock().unwrap();
+            state.guest_bytes += state.bytes.len();
+            state.bytes.clear();
+            state.guest_received = received;
+            state.guest_eof = eof;
+        }
+    }
+    Ok(())
+}
+
 /// Buffered stream data, closure flags, and output-loss or stdin-capacity accounting.
 ///
 /// Guest-side stdin bytes still count against capacity until consumed. Snapshot
@@ -825,6 +1123,8 @@ impl Execution {
     /// Return guest poll flags immediately or queue a readiness-only reply future.
     ///
     /// Observes stream state without consuming input or committing output.
+    /// Queued readiness is resource-bound: restored guest callbacks must rearm
+    /// their watches rather than replay a captured readiness observation.
     fn stdio_poll(&self, stream: u64) -> hyperlight_host::Result<Vec<u8>> {
         let Some(pipe) = self.pipes.get(stream as usize).cloned() else {
             return Ok(Self::stdio_error(errno::EINVAL));
@@ -866,7 +1166,12 @@ impl Execution {
         if let Some(reply) = reply.as_mut().now_or_never() {
             return Ok(reply);
         }
-        match self.inbox.lock().unwrap().submit_reply(reply) {
+        match self
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_resource_reply(reply.map(Ok))
+        {
             Ok(id) => {
                 let mut reply = vec![2];
                 reply.extend_from_slice(&id.to_le_bytes());
@@ -921,7 +1226,7 @@ impl Execution {
         Self {
             id,
             command,
-            driving: Mutex::new(DrivingState {
+            driving: super::NotifyingMutex::new(DrivingState {
                 parked: Arc::new(AtomicBool::new(false)),
                 generation: 1,
                 streams,
@@ -1105,6 +1410,66 @@ impl Execution {
 mod tests {
     use super::*;
 
+    fn checkpoint_stdin(
+        entries: &[Arc<Execution>],
+        mut send: impl FnMut(Vec<u8>) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        checkpoint_inputs(entries, &[], |batch, ids| {
+            assert!(ids.is_empty());
+            assert!(batch.len() <= async_calls::MAX_BATCH_BYTES);
+            let len = u32::from_le_bytes(batch[4..8].try_into().unwrap()) as usize;
+            send(batch[8..8 + len].to_vec())
+        })
+    }
+
+    #[test]
+    fn checkpoints_combine_input_and_replies_and_bound_large_reply_batches() {
+        let entry = execution();
+        entry.pipes[0].state.lock().unwrap().bytes.extend(b"stdin");
+        let records: Vec<_> = (1..=20u64)
+            .map(|id| {
+                [
+                    id.to_le_bytes().as_slice(),
+                    &65536u32.to_le_bytes(),
+                    &vec![0; 65536],
+                ]
+                .concat()
+            })
+            .collect();
+        let replies: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(i, record)| (i as u64 + 1, record.as_slice()))
+            .collect();
+        let mut calls = 0;
+        let mut received = Vec::new();
+        checkpoint_inputs(std::slice::from_ref(&entry), &replies[..1], |batch, ids| {
+            calls += 1;
+            assert_eq!(u32::from_le_bytes(batch[12..16].try_into().unwrap()), 1);
+            assert_eq!(ids, &[1]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        calls = 0;
+        checkpoint_inputs(&[entry], &replies[1..], |batch, ids| {
+            calls += 1;
+            assert!(batch.len() <= async_calls::MAX_BATCH_BYTES);
+            let offset = 8 + u32::from_le_bytes(batch[4..8].try_into().unwrap()) as usize;
+            let records: Vec<_> = async_calls::batch_records(&batch[offset..]).collect();
+            assert_eq!(records.len(), ids.len());
+            for ((id, record), expected_id) in records.iter().zip(ids) {
+                assert_eq!(id, expected_id);
+                assert_eq!(*record, replies[*id as usize - 1].1);
+            }
+            received.extend_from_slice(ids);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(received, (2..=20).collect::<Vec<_>>());
+    }
+
     fn execution() -> Arc<Execution> {
         let inbox = Arc::new(Mutex::new(async_calls::Inbox::default()));
         inbox.lock().unwrap().negotiated = true;
@@ -1122,6 +1487,152 @@ mod tests {
                 stdio: [crate::command::Stdio::piped(); 3],
             },
         ))
+    }
+
+    #[test]
+    fn stdin_batches_are_bounded_acknowledged_and_skip_unchanged_state() {
+        let entries: Vec<_> = (1..=20)
+            .map(|id| {
+                let mut entry = execution();
+                Arc::get_mut(&mut entry).unwrap().id = id;
+                entry.pipes[0].state.lock().unwrap().bytes = vec![id as u8; PIPE_CAPACITY].into();
+                entry
+            })
+            .collect();
+        let mut lengths = Vec::new();
+        let mut seen = Vec::new();
+        checkpoint_stdin(&entries, |batch| {
+            assert!(batch.len() <= crate::CALL_PAYLOAD_MAX);
+            lengths.push(batch.len());
+            let records = u32::from_le_bytes(batch[4..8].try_into().unwrap());
+            let mut offset = 8;
+            for _ in 0..records {
+                let id = u64::from_le_bytes(batch[offset..offset + 8].try_into().unwrap());
+                let len = u32::from_le_bytes(batch[offset + 16..offset + 20].try_into().unwrap())
+                    as usize;
+                assert_eq!(len, PIPE_CAPACITY);
+                assert!(
+                    batch[offset + 24..offset + 24 + len]
+                        .iter()
+                        .all(|&b| b == id as u8)
+                );
+                seen.push(id);
+                offset += 24 + len;
+            }
+            assert_eq!(offset, batch.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lengths.len(), 2);
+        assert_eq!(seen, (1..=20).collect::<Vec<_>>());
+        checkpoint_stdin(&entries, |_| {
+            panic!("unchanged input must not enter the guest")
+        })
+        .unwrap();
+        entries[0].pipes[0].eof();
+        assert!(
+            checkpoint_stdin(&entries, |_| Err(
+                hyperlight_host::new_error!("rejected").into()
+            ))
+            .is_err()
+        );
+        assert!(!entries[0].pipes[0].state.lock().unwrap().guest_eof);
+        let mut calls = 0;
+        checkpoint_stdin(&entries, |batch| {
+            calls += 1;
+            assert_eq!(batch.len(), 32);
+            assert_eq!(&batch[28..32], &1u32.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        checkpoint_stdin(&entries, |_| panic!("EOF already committed")).unwrap();
+    }
+
+    #[test]
+    fn stdin_batch_retry_retains_only_unacknowledged_input() {
+        let entries: Vec<_> = (1..=20)
+            .map(|id| {
+                let mut entry = execution();
+                Arc::get_mut(&mut entry).unwrap().id = id;
+                entry.pipes[0].state.lock().unwrap().bytes = vec![id as u8; PIPE_CAPACITY].into();
+                entry
+            })
+            .collect();
+        let mut calls = 0;
+        let mut failed = Vec::new();
+        assert!(
+            checkpoint_stdin(&entries, |batch| {
+                calls += 1;
+                if calls == 2 {
+                    failed = batch;
+                    return Err(hyperlight_host::new_error!("second batch rejected").into());
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 2);
+        assert!(entries[0].pipes[0].state.lock().unwrap().bytes.is_empty());
+        assert_eq!(
+            entries.last().unwrap().pipes[0]
+                .state
+                .lock()
+                .unwrap()
+                .bytes
+                .len(),
+            PIPE_CAPACITY
+        );
+        checkpoint_stdin(&entries, |batch| {
+            assert_eq!(batch, failed);
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        checkpoint_stdin(&entries, |_| panic!("all input was acknowledged")).unwrap();
+    }
+
+    #[test]
+    fn stdin_checkpoint_shares_capacity_and_preserves_eof_order() {
+        let entry = execution();
+        let pipe = &entry.pipes[0];
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let input = vec![b'a'; PIPE_CAPACITY];
+        assert!(matches!(
+            pipe.write(&mut cx, &input),
+            Poll::Ready(Ok(PIPE_CAPACITY))
+        ));
+        assert!(
+            checkpoint_stdin(std::slice::from_ref(&entry), |_| {
+                Err(hyperlight_host::new_error!("failed batch").into())
+            })
+            .is_err()
+        );
+        assert_eq!(pipe.state.lock().unwrap().bytes.len(), PIPE_CAPACITY);
+        checkpoint_stdin(std::slice::from_ref(&entry), |_| Ok(())).unwrap();
+        assert!(pipe.consume_stdin(PIPE_CAPACITY as u64 + 1, 0).is_err());
+        assert!(
+            pipe.consume_stdin(PIPE_CAPACITY as u64, PIPE_CAPACITY as u64 + 1)
+                .is_err()
+        );
+        assert!(pipe.state.lock().unwrap().bytes.is_empty());
+        assert!(pipe.write(&mut cx, b"z").is_pending());
+        // Consuming one guest byte, not staging it, restores one write credit.
+        pipe.consume_stdin(PIPE_CAPACITY as u64, (PIPE_CAPACITY - 1) as u64)
+            .unwrap();
+        assert!(matches!(pipe.write(&mut cx, b"z"), Poll::Ready(Ok(1))));
+        pipe.eof();
+        assert_eq!(pipe.consume_stdin(PIPE_CAPACITY as u64, 0).unwrap(), [0, 0]);
+        checkpoint_stdin(std::slice::from_ref(&entry), |_| Ok(())).unwrap();
+        assert_eq!(
+            pipe.consume_stdin(PIPE_CAPACITY as u64 + 1, 1).unwrap(),
+            [0, 1]
+        );
+        assert_eq!(
+            pipe.consume_stdin(PIPE_CAPACITY as u64 + 1, 0).unwrap(),
+            [0, 1]
+        );
     }
 
     #[test]
@@ -1212,6 +1723,7 @@ mod tests {
         assert_eq!(execution.io(2, 1, vec![1]).unwrap(), [1, 32, 0, 0, 0]);
         let inbox = execution.inbox.lock().unwrap();
         assert!(!inbox.is_pending());
+        assert_eq!(inbox.next_id(), 0);
     }
 
     #[test]
@@ -1354,6 +1866,8 @@ mod tests {
                     .unwrap(),
                 async_calls::Wake::Calls
             );
+            // A readiness observation may be delivered live, but must not be checkpointed.
+            assert_eq!(calls.snapshot_batch(), async_calls::empty_batch());
             assert_eq!(
                 &calls.take_batch()[20..],
                 &[0, if stream == 0 { 1 } else { 4 }, 0, 0, 0]
@@ -1366,6 +1880,102 @@ mod tests {
                     PIPE_CAPACITY - IO_CHUNK
                 }
             );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader C fixtures"]
+    async fn completed_stdio_readiness_does_not_break_live_or_parked_snapshots() {
+        use crate::command::Stdio;
+        use futures::io::AsyncReadExt;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader");
+        for parked in [false, true] {
+            let sandbox = crate::SandboxBuilder::from_initrd(root.join("c-rootfs.cpio"))
+                .mount(crate::Mount::ro(root.join("bins/c"), "/mnt/bin"))
+                .scratch_mb(128)
+                .echo_output(false)
+                .boot_commands()
+                .unwrap();
+            let mut child = sandbox
+                .command("/mnt/bin/command")
+                .arg("stdio-backpressure")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .await
+                .unwrap();
+            let id = child.execution_id();
+            let mut stderr = child.stderr.take().unwrap();
+            let mut marker = [0; 8];
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                futures::future::select(
+                    Box::pin(stderr.read_exact(&mut marker)),
+                    Box::pin(child.wait()),
+                ),
+            )
+            .await
+            .unwrap()
+            {
+                futures::future::Either::Left((read, _)) => read.unwrap(),
+                futures::future::Either::Right((status, _)) => {
+                    panic!("command exited before blocking on stdout: {status:?}");
+                }
+            }
+            assert_eq!(&marker, b"blocked\n");
+
+            // Free one chunk, then complete the readiness future while VM access is blocked.
+            let mut drained = vec![0; IO_CHUNK];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut drained)
+                .await
+                .unwrap();
+            assert!(drained.iter().all(|byte| *byte == b'x'));
+            {
+                let _vm = sandbox.0.sandbox.lock().unwrap();
+                assert!(child.wait().now_or_never().is_none());
+            }
+            let execution = sandbox.0.executions.get(id.0).unwrap();
+            assert_eq!(
+                poll_fn(|cx| execution.calls.lock().unwrap().poll_batch(cx))
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+                async_calls::Wake::Calls
+            );
+            let child = if parked {
+                child.park();
+                None
+            } else {
+                Some(child)
+            };
+
+            // Capture before the reply can enter the guest's callback-based waiter.
+            let snapshot = sandbox.snapshot().await.unwrap();
+            let fork = crate::SandboxBuilder::from_command_snapshot(&snapshot)
+                .echo_output(false)
+                .boot_commands()
+                .unwrap();
+            let original = match child {
+                Some(child) => child,
+                None => sandbox.children()[id].restore().await.unwrap(),
+            };
+            let copy = fork.children()[id].restore().await.unwrap();
+            for (child, retained) in [(original, PIPE_CAPACITY - IO_CHUNK), (copy, 0)] {
+                let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(output.status.success());
+                // The restored watch must discover writable stdout and finish the final write.
+                let mut expected = vec![b'x'; retained];
+                expected.push(b'!');
+                assert_eq!(output.stdout, expected);
+            }
         }
     }
 
