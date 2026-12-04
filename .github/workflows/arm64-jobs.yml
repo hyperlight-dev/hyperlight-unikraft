@@ -297,16 +297,7 @@ jobs:
           failed=
           for demo in supply-chain autonomous http-flask http-express http-kestrel pptx agent-fw-local; do
             echo "::group::$demo"
-            if ! python ci/run_demo.py "$demo"; then
-              # http-express wedges the guest vCPU on the nested-virt linux-arm64
-              # runner (hyperlight-dev/hyperlight#2025); don't fail the job for it
-              # there.  Revert when #2025 is fixed.
-              if [ "$demo" = http-express ] && [ "${{ matrix.os }}" = linux ]; then
-                echo "::warning::$demo: known nested-virt linux-arm64 failure (hyperlight#2025); not failing the job"
-              else
-                failed="$failed $demo"
-              fi
-            fi
+            python ci/run_demo.py "$demo" || failed="$failed $demo"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then
@@ -332,12 +323,7 @@ jobs:
         package: [smolagents, mcp, verl, openai-agents]
         os: ${{ fromJSON(needs.plan.outputs.hosts) }}
         deps: [oldest, newest]
-        # verl and openai-agents run on Linux only.  smolagents and mcp wedge
-        # the guest vCPU on the nested-virt linux-arm64 runner
-        # (hyperlight-dev/hyperlight#2025): they hang to the 45-minute timeout,
-        # which ends as a cancellation that continue-on-error cannot mask, so
-        # skip them there rather than file a nightly issue for a known bug.
-        # Revert (hyperlight-unikraft#262) when #2025 is fixed.
+        # verl and openai-agents run on Linux only.
         exclude:
           - package: verl
             os: macos
@@ -347,10 +333,6 @@ jobs:
             os: macos
           - package: openai-agents
             os: windows
-          - package: smolagents
-            os: linux
-          - package: mcp
-            os: linux
         include:
           - deps: oldest
             python: "3.10"
