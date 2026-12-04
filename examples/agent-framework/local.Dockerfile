@@ -19,8 +19,10 @@ FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3
 RUN apt-get update && apt-get install -y --no-install-recommends git build-essential cmake \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=base / /rootfs/
+# opentelemetry-api 1.46.0 changed get_logger(), and agent-framework-core
+# (through 1.26.0) fails at import with it: drop the pin once it is fixed there.
 RUN pip install --no-cache-dir --target /rootfs/usr/local/lib/python3.12/site-packages \
-        agent-framework-core
+        agent-framework-core 'opentelemetry-api<1.46'
 # SSE-only, no AVX/AVX2/AVX512/FMA/F16C (all VEX-encoded and unsupported here),
 # and no OpenMP.
 ENV CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_OPENMP=OFF"
