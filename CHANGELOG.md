@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Code coverage (#123): `coverage.yml` measures how much of the library and `hluk` the Rust tests cover, weekly on `main`, running them as tier 1's Linux test job does; `hluk` is measured where the integration tests run it as a program too. The run's page has the summary, per file, and its artifacts an HTML report, per line, and an LCOV file. `ci-report.yml` reports a failed run as it does a failed CI run on `main`. Locally, `just coverage-run` runs the tests instrumented, and `just coverage`, `just coverage-html` or `just coverage-lcov` reports on them (see [`docs/ci.md`](docs/ci.md)).
 - Fuzzing of the host functions a guest calls (#51): three cargo-fuzz targets in `fuzz/` call the `fs_*` and `net_*` host functions as Hyperlight does, with what native code in a guest can send them, calls of the wrong shape included, and read DNS queries and answers as the network policy does. They check that every reply is well formed, with a Linux errno for a failure; that a read-only mount refuses every write, and nothing outside a mount can be read or changed through it; that no connection or datagram leaves under a policy that allows none, and an answer teaches the policy an address only from its resolver; and that a run leaves no file descriptor open. `fuzz.yml` runs each for an hour weekly on `main`, and for five minutes on a pull request that changes them or the code they fuzz; `ci-report.yml` reports a failed weekly run, and the input that failed is kept for the next. Locally, `just fuzz <target>` (see [`fuzz/README.md`](fuzz/README.md)). The library's `fuzzing` feature adds the module the targets use, which is not a stable API.
+- Opt-in [command API](docs/async-host-calls.md#command-process-trees):
+  `boot_commands()` launches executable process trees through the kernel, without
+  a driver. Each tree owns its host futures, sockets and timers, with async
+  lifecycle operations, named child lookup, and explicit parking/restoration.
+- Command pipes support Tokio and futures I/O, bounded backpressure, head/tail
+  capture and opt-in unbounded buffering. Poll I/O alongside the child's wait,
+  or use `wait_with_output()`. Unbounded collection can exhaust host memory.
+- [Command snapshots](docs/async-host-calls.md#command-snapshots) support independent
+  clones, in-place restore, compaction and checksummed OCI persistence. Capture
+  preserves the original execution; restored children start parked. Pending input
+  and retained data replies survive, but host-buffered output is not copied.
 - An opt-in async driving release benchmark, including
   latency, throughput, CPU use and VM-entry counts for calls, timers, fan-out
   and ready/delayed TCP and UDP peers.
@@ -21,6 +32,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The `command` feature gates the command API and host implementation; kernel
+  support is unconditional and legacy app/driver APIs remain available.
+  Snapshots captured with the feature require it on restore.
+- Halt-report v2 carries execution ownership and lifecycle events. Command
+  protocol v11, command snapshot format v7 and snapshot contract 24 require
+  fresh snapshots.
 - Socket creation, accept, receive, bind/listen, shutdown/disconnect, and
   socket queries/options use the async batch/completion path. Receive replies
   have waiter-owned storage; unclaimed new descriptors are closed on
