@@ -711,7 +711,8 @@ impl Net {
         let child = match &self.policy {
             Some(policy) => Self::new(policy.clone(), self.listen_ports.clone()),
             None => Self::disabled(),
-        };
+        }
+        .with_listen_redirect(self.listen_redirect);
         child.table.lock().unwrap().budget = self.table.lock().unwrap().budget.clone();
         child
     }
@@ -4639,6 +4640,35 @@ mod tests {
         assert_ne!(wait(&net, srv, POLLIN) & POLLIN, 0);
         let (conn, _) = net.accept(srv).unwrap();
         assert_eq!(net.local_addr(conn), Ok(loopback(other)));
+    }
+
+    /// Execution networks retain the parent's redirect and bind independent host listeners.
+    #[test]
+    #[cfg(feature = "command")]
+    fn fork_preserves_listener_redirect() {
+        let taken = std::net::TcpListener::bind(unspecified(0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let parent = redirected_net();
+        let a = parent.fork();
+        let b = parent.fork();
+        for net in [&a, &b] {
+            // A guest-selected port must not collide with the reserved host port.
+            let srv = tcp(net);
+            bind_and_listen(net, srv, unspecified(port));
+            let host = net.listen_addr(port).unwrap();
+            assert_eq!(host.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+            assert_ne!(host.port(), port);
+            assert_eq!(net.local_addr(srv), Ok(unspecified(port)));
+
+            // Ephemeral binds take a different path but must retain the same redirect.
+            let ephemeral = tcp(net);
+            bind_and_listen(net, ephemeral, unspecified(0));
+            let guest_port = net.local_addr(ephemeral).unwrap().port();
+            let host = net.listen_addr(guest_port).unwrap();
+            assert_eq!(host.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        }
+        assert_ne!(a.listen_addr(port), b.listen_addr(port));
+        assert_eq!(parent.listen_addr(port), None);
     }
 
     /// Two sandboxes (or one restored twice) listen on one guest port, each
