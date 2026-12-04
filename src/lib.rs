@@ -101,12 +101,15 @@ mod hostfs;
 mod hostnet;
 pub mod net_policy;
 mod profile;
+mod snapshot_oci;
 mod timer;
 
 const COMMAND_SNAPSHOT_METADATA: &str = "hluk.commands";
 const COMMAND_HOST_METADATA: &str = "hluk.command-host";
 
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
+#[cfg(feature = "command")]
+pub use command::snapshot::{load_command_snapshot, save_command_snapshot};
 pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
 pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
@@ -720,7 +723,7 @@ pub const SNAPSHOT_KEY: &str = env!("HLUK_SNAPSHOT_KEY");
 
 /// The name a snapshot is saved under in its directory: this release and
 /// its [`SNAPSHOT_KEY`], `<release>-<key>`.  A load matches the key
-/// ([`load_snapshot`]); the release is for the message when none does.
+/// ([`load_snapshot`]), preferring this release when several tags match.
 /// (Both must stay valid in an OCI tag: no `+build` metadata; the unit
 /// test below keeps that honest.)
 fn snapshot_tag() -> OciTag {
@@ -827,6 +830,14 @@ pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
 
 fn load_snapshot_image(dir: &Path) -> Result<Arc<Snapshot>> {
     let tag = snapshot_reference(dir)?;
+    if snapshot_oci::is_command(dir, tag.as_str())? {
+        let guidance = if cfg!(feature = "command") {
+            "this is a command snapshot; use load_command_snapshot"
+        } else {
+            "restoring this snapshot requires the command feature"
+        };
+        return Err(hyperlight_host::new_error!("{}", guidance).into());
+    }
     let snapshot = Arc::new(Snapshot::load(dir, tag)?);
     #[cfg(not(feature = "command"))]
     check_snapshot_features(&snapshot)?;
@@ -849,15 +860,19 @@ fn check_snapshot_features(snapshot: &Snapshot) -> Result<()> {
 }
 
 fn snapshot_reference(dir: &Path) -> Result<OciTag> {
-    // The index names every save by release and key.  Load the one with
-    // this build's key, whichever release saved it; otherwise say which
+    // Prefer this release's save, then another release with this build's
+    // key; otherwise say which
     // releases did, and what to do.  With no index to read, the layout
     // code reports that.
+    let current = snapshot_tag();
     let tag = match snapshot_tags(dir) {
         Some(tags) => match tags
             .iter()
-            .find(|t| snapshot_tag_key(t) == Some(SNAPSHOT_KEY))
-        {
+            .find(|t| t.as_str() == current.as_str())
+            .or_else(|| {
+                tags.iter()
+                    .find(|t| snapshot_tag_key(t) == Some(SNAPSHOT_KEY))
+            }) {
             Some(tag) => tag.parse::<OciTag>().map_err(|e| {
                 Error::Hyperlight(hyperlight_host::new_error!("snapshot tag {:?}: {}", tag, e))
             })?,
@@ -876,7 +891,7 @@ fn snapshot_reference(dir: &Path) -> Result<OciTag> {
                 });
             }
         },
-        None => snapshot_tag(),
+        None => current,
     };
     Ok(tag)
 }
@@ -2793,6 +2808,14 @@ impl SandboxBuilder {
         Ok(Self::from_snapshot(load_snapshot(dir)?))
     }
 
+    /// [`from_command_snapshot`](Self::from_command_snapshot) with a snapshot
+    /// read from `dir` by [`load_command_snapshot`]. Configure host resources
+    /// again, then call [`CommandSandboxBuilder::boot_commands`].
+    #[cfg(feature = "command")]
+    pub fn from_command_snapshot_dir(dir: impl AsRef<Path>) -> Result<CommandSandboxBuilder> {
+        Ok(Self::from_command_snapshot(&load_command_snapshot(dir)?))
+    }
+
     /// Register the host functions, bring the guest to a running state, and
     /// return it as an [`AppSandbox`].
     ///
@@ -4364,6 +4387,40 @@ mod tests {
             describe_snapshot_tag(&tag),
             format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn snapshot_reference_prefers_current_release_over_compatible_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = format!("0.0.0-{SNAPSHOT_KEY}");
+        let current = snapshot_tag().to_string();
+        for tags in [
+            vec![older.as_str(), current.as_str()],
+            vec![current.as_str(), older.as_str()],
+            vec![older.as_str()],
+        ] {
+            let manifests: Vec<_> = tags
+                .iter()
+                .map(|tag| {
+                    serde_json::json!({
+                        "annotations": {"org.opencontainers.image.ref.name": tag}
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.path().join("index.json"),
+                serde_json::to_vec(&serde_json::json!({"manifests": manifests})).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                snapshot_reference(dir.path()).unwrap().as_str(),
+                if tags.contains(&current.as_str()) {
+                    &current
+                } else {
+                    &older
+                }
+            );
+        }
     }
 
     /// The builder is `Sync` without the function being so: it may hold a
