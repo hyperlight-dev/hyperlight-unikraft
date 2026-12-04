@@ -64,6 +64,8 @@ pub(crate) struct Inbox {
     pub negotiated: bool,
     budget: Arc<Mutex<Budget>>,
     outstanding: HashMap<u64, AbortHandle>,
+    #[cfg(feature = "command")]
+    resource_bound: HashSet<u64>,
     queued: Vec<(u64, Operation)>,
     cleanup: HashMap<u64, CancelCleanup>,
 }
@@ -138,9 +140,25 @@ impl Inbox {
             .remove(&id)
             .expect("new submission must be outstanding");
         self.outstanding.insert(guest_id, abort);
+        #[cfg(feature = "command")]
+        if self.resource_bound.remove(&id) {
+            self.resource_bound.insert(guest_id);
+        }
         self.budget.lock().unwrap().guest_ids.insert(guest_id);
         if let Some(cleanup) = self.cleanup.remove(&id) {
             self.cleanup.insert(guest_id, cleanup);
+        }
+    }
+
+    #[cfg(feature = "command")]
+    pub fn child(&self) -> Self {
+        Self {
+            negotiated: self.negotiated,
+            budget: self.budget.clone(),
+            outstanding: HashMap::new(),
+            resource_bound: HashSet::new(),
+            queued: Vec::new(),
+            cleanup: HashMap::new(),
         }
     }
 
@@ -194,6 +212,21 @@ impl Inbox {
         Ok(id)
     }
 
+    pub fn submit_resource_reply(
+        &mut self,
+        reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    ) -> Result<u64, String> {
+        let id = self.submit_fallible_reply(reply)?;
+        #[cfg(feature = "command")]
+        self.resource_bound.insert(id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "command")]
+    pub(crate) fn mark_resource_bound(&mut self, id: u64) {
+        self.resource_bound.insert(id);
+    }
+
     pub fn is_pending(&self) -> bool {
         !self.outstanding.is_empty()
     }
@@ -223,6 +256,8 @@ impl Inbox {
     }
 
     pub fn cancel(&mut self, id: u64) {
+        #[cfg(feature = "command")]
+        self.resource_bound.remove(&id);
         if let Some(abort) = self.outstanding.remove(&id) {
             {
                 let mut budget = self.budget.lock().unwrap();
@@ -236,6 +271,8 @@ impl Inbox {
     }
 
     fn delivered(&mut self, id: u64) {
+        #[cfg(feature = "command")]
+        self.resource_bound.remove(&id);
         if self.outstanding.remove(&id).is_some() {
             let mut budget = self.budget.lock().unwrap();
             budget.outstanding -= 1;
@@ -258,6 +295,8 @@ impl Inbox {
                 abort.abort();
             }
         }
+        #[cfg(feature = "command")]
+        self.resource_bound.clear();
         self.queued.clear();
         self.cleanup.clear();
     }
@@ -406,6 +445,39 @@ impl PendingCalls {
         self.batch_ids.clear();
         self.inbox.lock().unwrap().clear();
     }
+
+    #[cfg(feature = "command")]
+    pub fn suspend(&mut self) -> Vec<u8> {
+        let batch = self.snapshot_batch();
+        self.clear();
+        batch
+    }
+
+    #[cfg(feature = "command")]
+    pub fn snapshot_batch(&self) -> Vec<u8> {
+        let mut batch: Vec<_> = [VERSION as u32, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut count = 0u32;
+        let mut offset = 8;
+        {
+            let inbox = self.inbox.lock().unwrap();
+            for id in &self.batch_ids {
+                let len =
+                    u32::from_le_bytes(self.batch[offset + 8..offset + 12].try_into().unwrap())
+                        as usize;
+                let end = offset + 12 + len;
+                if !inbox.resource_bound.contains(id) {
+                    batch.extend_from_slice(&self.batch[offset..end]);
+                    count += 1;
+                }
+                offset = end;
+            }
+        }
+        batch[4..8].copy_from_slice(&count.to_le_bytes());
+        batch
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +544,79 @@ mod tests {
             .unwrap()
             .check_guest_ids(&[GUEST_ID_BIT + 1])
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "command")]
+    async fn child_engines_poll_only_their_own_operations() {
+        let parent = engine();
+        let mut a = PendingCalls::new(Arc::new(Mutex::new(parent.inbox.lock().unwrap().child())));
+        let mut b = PendingCalls::new(Arc::new(Mutex::new(parent.inbox.lock().unwrap().child())));
+        let (send, receive) = futures::channel::oneshot::channel::<()>();
+        let b_id = b
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_reply(async move {
+                send.send(()).unwrap();
+                vec![0]
+            })
+            .unwrap();
+        let a_id = submit(&a, "a");
+        assert_ne!(a_id, b_id);
+        assert_eq!(poll_fn(|cx| a.poll_batch(cx)).await.unwrap(), Wake::Calls);
+        assert!(receive.now_or_never().is_none());
+        a.delivered();
+        b.inbox.lock().unwrap().cancel(b_id);
+        assert!(poll_fn(|cx| b.poll_batch(cx)).now_or_never().is_none());
+        assert_eq!(
+            parent
+                .inbox
+                .lock()
+                .unwrap()
+                .budget
+                .lock()
+                .unwrap()
+                .outstanding,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "command")]
+    fn child_queues_share_capacity_and_release_it_exactly_once() {
+        let parent = engine();
+        let mut a = parent.inbox.lock().unwrap().child();
+        let mut b = a.child();
+        let mut first = 0;
+        for i in 0..MAX_PENDING {
+            let id = (if i % 2 == 0 { &mut a } else { &mut b })
+                .submit_reply(std::future::pending())
+                .unwrap();
+            if i == 0 {
+                first = id;
+            }
+        }
+        assert!(a.submit_reply(async { vec![0] }).is_err());
+        assert!(b.submit_reply(async { vec![0] }).is_err());
+        a.cancel(first);
+        a.cancel(first);
+        b.submit_reply(async { vec![0] }).unwrap();
+        assert!(a.submit_reply(async { vec![0] }).is_err());
+        drop(a);
+        drop(b);
+        let budget = parent.inbox.lock().unwrap().budget.clone();
+        assert_eq!(budget.lock().unwrap().outstanding, 0);
+        budget.lock().unwrap().next_id = u64::MAX;
+        assert!(
+            parent
+                .inbox
+                .lock()
+                .unwrap()
+                .submit_reply(async { vec![0] })
+                .is_err()
+        );
+        assert_eq!(budget.lock().unwrap().outstanding, 0);
     }
 
     #[tokio::test]

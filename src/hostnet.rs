@@ -35,6 +35,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
+#[cfg(feature = "command")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, ready};
@@ -360,6 +362,8 @@ struct GuestBind {
 }
 
 struct Socket {
+    #[cfg(feature = "command")]
+    _permit: SocketPermit,
     handle: OwnedFd,
     meta: SockMeta,
     registration: Option<AsyncSocket>,
@@ -371,6 +375,16 @@ struct Socket {
     /// not watched, or unread data on it would make every wait return at
     /// once and spin the step loop.
     interests: PollFlags,
+}
+
+#[cfg(feature = "command")]
+struct SocketPermit(Arc<AtomicUsize>);
+
+#[cfg(feature = "command")]
+impl Drop for SocketPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Socket {
@@ -401,6 +415,8 @@ impl Socket {
 
 /// Guest fd → host socket. Dropping an entry releases all its socket state.
 struct SocketTable {
+    #[cfg(feature = "command")]
+    budget: Arc<AtomicUsize>,
     sockets: HashMap<i32, Socket>,
     next_fd: i32,
 }
@@ -408,6 +424,8 @@ struct SocketTable {
 impl SocketTable {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "command")]
+            budget: Arc::default(),
             sockets: HashMap::new(),
             next_fd: 3, // skip stdin/stdout/stderr
         }
@@ -434,14 +452,23 @@ impl SocketTable {
         udp: bool,
         origin: Option<(AddressFamily, Option<Protocol>)>,
     ) -> Res<i32> {
+        #[cfg(not(feature = "command"))]
         if self.sockets.len() >= MAX_SOCKETS {
             return Err(errno::EMFILE);
         }
+        #[cfg(feature = "command")]
+        self.budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_SOCKETS).then(|| count + 1)
+            })
+            .map_err(|_| errno::EMFILE)?;
         let fd = self.next_fd;
         self.next_fd = self.next_fd.wrapping_add(1);
         self.sockets.insert(
             fd,
             Socket {
+                #[cfg(feature = "command")]
+                _permit: SocketPermit(self.budget.clone()),
                 handle: sock,
                 meta: SockMeta {
                     udp,
@@ -679,6 +706,16 @@ impl Drop for Net {
 }
 
 impl Net {
+    #[cfg(feature = "command")]
+    pub(crate) fn fork(&self) -> Self {
+        let child = match &self.policy {
+            Some(policy) => Self::new(policy.clone(), self.listen_ports.clone()),
+            None => Self::disabled(),
+        };
+        child.table.lock().unwrap().budget = self.table.lock().unwrap().budget.clone();
+        child
+    }
+
     pub(crate) fn new(policy: NetworkPolicy, listen_ports: Option<ListenPorts>) -> Self {
         // WinSock must be initialised before any socket call; std does
         // this lazily for its own types but rustix calls it directly.
@@ -796,7 +833,11 @@ impl Net {
                 -errno::EACCES
             })
         };
-        match inbox.lock().unwrap().submit_reply(reply) {
+        match inbox
+            .lock()
+            .unwrap()
+            .submit_resource_reply(async move { Ok(reply.await) })
+        {
             Ok(id) => crate::async_calls::pending_reply(id),
             Err(error) => {
                 tracing::warn!(%error, "cannot queue asynchronous network policy check");
@@ -1662,11 +1703,11 @@ impl Net {
             .await?;
             Ok(int_reply(1))
         };
-        match inbox
-            .lock()
-            .unwrap()
-            .submit_tracked_reply(reply, move || drop(cancelled), || {})
-        {
+        let mut inbox = inbox.lock().unwrap();
+        let submitted = inbox.submit_tracked_reply(reply, move || drop(cancelled), || {});
+        #[cfg(feature = "command")]
+        let submitted = submitted.inspect(|id| inbox.mark_resource_bound(*id));
+        match submitted {
             Ok(id) => crate::async_calls::pending_reply(id),
             Err(error) => {
                 tracing::warn!(%error, "cannot queue asynchronous network wait");
@@ -2020,7 +2061,7 @@ impl Net {
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
         profile: &Arc<crate::profile::Profile>,
     ) -> Vec<u8> {
-        match request {
+        let reply = match request {
             AsyncRequest::Wait => self.wait_reply(inbox),
             AsyncRequest::Connect(fd, family, addr, port) => {
                 match parse_addr(family, &addr, port) {
@@ -2080,7 +2121,13 @@ impl Net {
                     }
                 }
             }
+        };
+        #[cfg(feature = "command")]
+        if reply.len() == 9 && reply[0] == 2 {
+            let id = u64::from_le_bytes(reply[1..].try_into().unwrap());
+            inbox.lock().unwrap().mark_resource_bound(id);
         }
+        reply
     }
 }
 
@@ -2095,29 +2142,50 @@ pub(crate) fn register(
     net: &Arc<Net>,
     profile: &Arc<crate::profile::Profile>,
     inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+    #[cfg(feature = "command")] owners: &Arc<crate::command::execution::Executions>,
 ) -> hyperlight_host::Result<()> {
     let net = net.clone();
     let n = net.clone();
     let pending = inbox.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_wait_async",
         move || -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_wait_async");
-            Ok(n.async_reply(AsyncRequest::Wait, &pending, &prof))
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
+            let pending = &pending;
+            #[cfg(feature = "command")]
+            let pending = execution.as_ref().map_or(pending, |e| &e.inbox);
+            Ok(n.async_reply(AsyncRequest::Wait, pending, &prof))
         },
     )?;
 
     let n = net.clone();
     let pending = inbox.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_connect_async",
         move |fd: i32, family: i32, addr: String, port: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_connect_async");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
+            let pending = &pending;
+            #[cfg(feature = "command")]
+            let pending = execution.as_ref().map_or(pending, |e| &e.inbox);
             Ok(n.async_reply(
                 AsyncRequest::Connect(fd, family, addr, port),
-                &pending,
+                pending,
                 &prof,
             ))
         },
@@ -2125,6 +2193,8 @@ pub(crate) fn register(
     let n = net.clone();
     let pending = inbox.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_sendto_async",
         move |fd: i32,
@@ -2134,9 +2204,17 @@ pub(crate) fn register(
               port: i32|
               -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_sendto_async");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
+            let pending = &pending;
+            #[cfg(feature = "command")]
+            let pending = execution.as_ref().map_or(pending, |e| &e.inbox);
             Ok(n.async_reply(
                 AsyncRequest::SendTo(fd, data, family, addr, port),
-                &pending,
+                pending,
                 &prof,
             ))
         },
@@ -2145,21 +2223,38 @@ pub(crate) fn register(
     let n = net.clone();
     let pending = inbox.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_send_async",
         move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_send_async");
-            Ok(n.async_reply(AsyncRequest::Send(fd, data), &pending, &prof))
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
+            let pending = &pending;
+            #[cfg(feature = "command")]
+            let pending = execution.as_ref().map_or(pending, |e| &e.inbox);
+            Ok(n.async_reply(AsyncRequest::Send(fd, data), pending, &prof))
         },
     )?;
 
     // net_socket(family, type, protocol) -> fd or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_socket",
         move |family: i32, ty: i32, proto: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_socket");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.socket(family, ty, proto), |fd| fd))
         },
     )?;
@@ -2167,10 +2262,17 @@ pub(crate) fn register(
     // net_bind(fd, family, addr, port) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_bind",
         move |fd: i32, family: i32, addr: String, port: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_bind");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             let Some(sa) = parse_addr(family, &addr, port) else {
                 return Ok(-errno::EINVAL);
             };
@@ -2181,10 +2283,17 @@ pub(crate) fn register(
     // net_listen(fd, backlog) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_listen",
         move |fd: i32, backlog: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_listen");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.listen(fd, backlog), |()| 0))
         },
     )?;
@@ -2192,10 +2301,17 @@ pub(crate) fn register(
     // net_accept(fd) -> [i32 new_fd | packed peer addr]
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_accept",
         move |fd: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_accept");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(accept_result(n.accept(fd)))
         },
     )?;
@@ -2203,10 +2319,17 @@ pub(crate) fn register(
     // net_connect(fd, family, addr, port) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_connect",
         move |fd: i32, family: i32, addr: String, port: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_connect");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             let Some(sa) = parse_addr(family, &addr, port) else {
                 return Ok(-errno::EINVAL);
             };
@@ -2217,10 +2340,17 @@ pub(crate) fn register(
     // net_send(fd, data) -> bytes_sent or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_send",
         move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_send");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.send(fd, &data), |sent| sent as i32))
         },
     )?;
@@ -2228,6 +2358,8 @@ pub(crate) fn register(
     // net_sendto(fd, data, family, addr, port) -> bytes_sent or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_sendto",
         move |fd: i32,
@@ -2237,6 +2369,11 @@ pub(crate) fn register(
               port: i32|
               -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_sendto");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             let Some(sa) = parse_addr(family, &addr, port) else {
                 return Ok(-errno::EINVAL);
             };
@@ -2247,10 +2384,17 @@ pub(crate) fn register(
     // net_recvfrom(fd, len) -> [i32 len | packed src addr | data]
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_recvfrom",
         move |fd: i32, len: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_recvfrom");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             let len = usize::try_from(len).unwrap_or(0);
             Ok(recv_result(n.recvfrom(fd, len)))
         },
@@ -2259,10 +2403,17 @@ pub(crate) fn register(
     // net_shutdown(fd, how) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_shutdown",
         move |fd: i32, how: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_shutdown");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.shutdown(fd, how), |()| 0))
         },
     )?;
@@ -2270,10 +2421,17 @@ pub(crate) fn register(
     // net_close(fd) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_close",
         move |fd: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_close");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.close(fd), |()| 0))
         },
     )?;
@@ -2281,10 +2439,17 @@ pub(crate) fn register(
     // net_disconnect(fd) -> 0 or -errno: connect(AF_UNSPEC) on a datagram socket
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_disconnect",
         move |fd: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_disconnect");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.disconnect(fd), |()| 0))
         },
     )?;
@@ -2292,10 +2457,17 @@ pub(crate) fn register(
     // net_getpeername(fd) -> [i32 status | packed addr]
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_getpeername",
         move |fd: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_getpeername");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret_vec(n.peer_addr(fd).map(|sa| addr_result(&sa))))
         },
     )?;
@@ -2303,10 +2475,17 @@ pub(crate) fn register(
     // net_getsockname(fd) -> [i32 status | packed addr]
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_getsockname",
         move |fd: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_getsockname");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret_vec(n.local_addr(fd).map(|sa| addr_result(&sa))))
         },
     )?;
@@ -2314,10 +2493,17 @@ pub(crate) fn register(
     // net_getsockopt(fd, level, optname) -> value or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_getsockopt",
         move |fd: i32, level: i32, optname: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_getsockopt");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.getsockopt(fd, level, optname), |v| v))
         },
     )?;
@@ -2325,10 +2511,17 @@ pub(crate) fn register(
     // net_setsockopt(fd, level, optname, value) -> 0 or -errno
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_setsockopt",
         move |fd: i32, level: i32, optname: i32, value: i32| -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_setsockopt");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             Ok(ret(n.setsockopt(fd, level, optname, value), |()| 0))
         },
     )?;
@@ -2338,10 +2531,17 @@ pub(crate) fn register(
     // Input is 8 bytes per fd: i32 fd, i16 events, i16 pad.
     let n = net.clone();
     let prof = profile.clone();
+    #[cfg(feature = "command")]
+    let executions = owners.clone();
     target.register_host_function(
         "net_poll",
         move |pollfds: Vec<u8>, timeout_ms: i32| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_poll");
+            #[cfg(feature = "command")]
+            let execution = executions.current()?;
+            let n = &n;
+            #[cfg(feature = "command")]
+            let n = execution.as_ref().map_or(n, |e| &e.net);
             let entries: Vec<(i32, i16)> = pollfds
                 .as_chunks::<8>()
                 .0
@@ -2432,6 +2632,73 @@ mod tests {
     use rustix::fd::{AsRawFd, RawFd};
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[cfg(feature = "command")]
+    fn execution_socket_tables_share_the_sandbox_limit() {
+        let parent = Net::new(NetworkPolicy::AllowAll, None);
+        let a = parent.fork();
+        let b = parent.fork();
+        for _ in 0..MAX_SOCKETS - 1 {
+            a.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        }
+        let fd = b.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(parent.socket(AF_INET, SOCK_DGRAM, 0), Err(errno::EMFILE));
+        b.close(fd).unwrap();
+        parent.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        assert_eq!(b.socket(AF_INET, SOCK_DGRAM, 0), Err(errno::EMFILE));
+        drop(a);
+        for _ in 0..MAX_SOCKETS - 1 {
+            b.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        }
+        b.reset();
+        assert_eq!(
+            parent.table.lock().unwrap().budget.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "command")]
+    fn execution_socket_tables_reserve_capacity_atomically() {
+        let parent = Net::new(NetworkPolicy::AllowAll, None);
+        for _ in 0..MAX_SOCKETS - 1 {
+            parent.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+        }
+        let budget = parent.table.lock().unwrap().budget.clone();
+        let barrier = std::sync::Barrier::new(8);
+        let children = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let child = parent.fork();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let result = child.socket(AF_INET, SOCK_DGRAM, 0);
+                        (child, result)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            children.iter().filter(|(_, result)| result.is_ok()).count(),
+            1
+        );
+        for (_, result) in &children {
+            if let Err(error) = result {
+                assert_eq!(*error, errno::EMFILE);
+            }
+        }
+        assert_eq!(budget.load(Ordering::Relaxed), MAX_SOCKETS);
+        drop(children);
+        assert_eq!(budget.load(Ordering::Relaxed), MAX_SOCKETS - 1);
+        parent.reset();
+        assert_eq!(budget.load(Ordering::Relaxed), 0);
+    }
 
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
