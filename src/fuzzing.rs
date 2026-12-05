@@ -102,7 +102,14 @@ impl HostCalls {
         };
         let profile = profile::Profile::new();
         hostfs::register(&mut calls, mounts, &profile)?;
-        hostnet::register(&mut calls, &net, &profile, &inbox)?;
+        hostnet::register(
+            &mut calls,
+            &net,
+            &profile,
+            &inbox,
+            #[cfg(feature = "command")]
+            &Arc::default(),
+        )?;
         Ok(calls)
     }
 
@@ -213,6 +220,26 @@ pub fn allows(policy: &NetworkPolicy, addr: &SocketAddr, udp: bool) -> bool {
 mod tests {
     use super::*;
     use ParameterValue::{Int, String as Text, VecBytes};
+
+    #[test]
+    fn command_handlers_require_the_feature() {
+        let config = crate::GuestConfig::new(String::new(), None, 0, 0, vec![], None, None, None);
+        let mut calls = HostCalls::new(&[], None, None).unwrap();
+        config.register(&mut calls).unwrap();
+        let commands = calls
+            .names()
+            .filter(|name| name.starts_with("Command") || name.starts_with("Execution"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            !commands.is_empty(),
+            cfg!(feature = "command"),
+            "{commands:?}"
+        );
+        assert_eq!(
+            calls.call("CommandServiceVersion", vec![]).is_ok(),
+            cfg!(feature = "command")
+        );
+    }
 
     #[test]
     fn incompatible_async_initialization_cannot_enable_submissions() {

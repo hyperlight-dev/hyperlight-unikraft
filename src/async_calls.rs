@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -13,6 +13,40 @@ use crate::{CALL_PAYLOAD_MAX, H2G_BUFFER_SIZE, HOST_CALL_MAX, encode_host_reply}
 
 pub(crate) const VERSION: u64 = 1;
 
+#[cfg(feature = "command")]
+pub(crate) fn empty_batch() -> Vec<u8> {
+    [(VERSION as u32).to_le_bytes(), 0u32.to_le_bytes()].concat()
+}
+
+#[cfg(feature = "command")]
+pub(crate) fn batch_records(batch: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    let mut remaining = &batch[8..];
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let id = u64::from_le_bytes(remaining[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(remaining[8..12].try_into().unwrap()) as usize;
+        let record = &remaining[..12 + len];
+        remaining = &remaining[12 + len..];
+        Some((id, record))
+    })
+}
+
+#[cfg(feature = "command")]
+pub(crate) fn acknowledge_batch(batch: &mut Vec<u8>, ids: &[u64]) {
+    let mut kept = empty_batch();
+    let mut count = 0u32;
+    for (id, record) in batch_records(batch) {
+        if ids.binary_search(&id).is_err() {
+            kept.extend_from_slice(record);
+            count += 1;
+        }
+    }
+    kept[4..8].copy_from_slice(&count.to_le_bytes());
+    *batch = kept;
+}
+
 pub(crate) fn pending_reply(id: u64) -> Vec<u8> {
     let mut reply = vec![2];
     reply.extend_from_slice(&id.to_le_bytes());
@@ -22,7 +56,7 @@ pub(crate) fn pending_reply(id: u64) -> Vec<u8> {
 const MAX_PENDING: usize = 1024;
 const MAX_BATCH_COUNT: usize = 64;
 // Leave a receive buffer for control traffic as well as the framing reserve.
-const MAX_BATCH_BYTES: usize = CALL_PAYLOAD_MAX - H2G_BUFFER_SIZE;
+pub(crate) const MAX_BATCH_BYTES: usize = CALL_PAYLOAD_MAX - H2G_BUFFER_SIZE;
 const _: () = assert!(8 + 12 + HOST_CALL_MAX <= MAX_BATCH_BYTES);
 enum CompletionEvent {
     Call(u64, Vec<u8>),
@@ -62,10 +96,19 @@ impl Drop for CancelCleanup {
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub negotiated: bool,
-    next_id: u64,
+    budget: Arc<Mutex<Budget>>,
     outstanding: HashMap<u64, AbortHandle>,
+    #[cfg(feature = "command")]
+    resource_bound: HashSet<u64>,
     queued: Vec<(u64, Operation)>,
     cleanup: HashMap<u64, CancelCleanup>,
+}
+
+#[derive(Default)]
+struct Budget {
+    next_id: u64,
+    outstanding: usize,
+    guest_ids: HashSet<u64>,
 }
 
 impl Inbox {
@@ -85,10 +128,12 @@ impl Inbox {
             .iter()
             .filter(|id| self.outstanding.contains_key(id))
             .count();
-        if count > MAX_PENDING - self.outstanding.len() + released {
+        let budget = self.budget.lock().unwrap();
+        if count > MAX_PENDING - budget.outstanding + released {
             return Err("too many outstanding async host calls".into());
         }
-        self.next_id
+        budget
+            .next_id
             .checked_add(count as u64)
             .filter(|id| *id < GUEST_ID_BIT)
             .ok_or("async request IDs exhausted")?;
@@ -96,10 +141,9 @@ impl Inbox {
     }
 
     pub(crate) fn check_guest_ids(&self, ids: &[u64]) -> Result<(), String> {
+        let budget = self.budget.lock().unwrap();
         for (index, id) in ids.iter().enumerate() {
-            if id & GUEST_ID_BIT == 0
-                || ids[..index].contains(id)
-                || self.outstanding.contains_key(id)
+            if id & GUEST_ID_BIT == 0 || ids[..index].contains(id) || budget.guest_ids.contains(id)
             {
                 return Err("invalid or duplicate guest request ID".into());
             }
@@ -130,8 +174,36 @@ impl Inbox {
             .remove(&id)
             .expect("new submission must be outstanding");
         self.outstanding.insert(guest_id, abort);
+        #[cfg(feature = "command")]
+        if self.resource_bound.remove(&id) {
+            self.resource_bound.insert(guest_id);
+        }
+        self.budget.lock().unwrap().guest_ids.insert(guest_id);
         if let Some(cleanup) = self.cleanup.remove(&id) {
             self.cleanup.insert(guest_id, cleanup);
+        }
+    }
+
+    #[cfg(feature = "command")]
+    pub fn next_id(&self) -> u64 {
+        self.budget.lock().unwrap().next_id
+    }
+
+    #[cfg(feature = "command")]
+    pub fn restore_next_id(&self, next_id: u64) {
+        let mut budget = self.budget.lock().unwrap();
+        budget.next_id = budget.next_id.max(next_id);
+    }
+
+    #[cfg(feature = "command")]
+    pub fn child(&self) -> Self {
+        Self {
+            negotiated: self.negotiated,
+            budget: self.budget.clone(),
+            outstanding: HashMap::new(),
+            resource_bound: HashSet::new(),
+            queued: Vec::new(),
+            cleanup: HashMap::new(),
         }
     }
 
@@ -151,11 +223,18 @@ impl Inbox {
         reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
     ) -> Result<u64, String> {
         self.check_capacity(1)?;
-        let id = self
+        let mut budget = self.budget.lock().unwrap();
+        if budget.outstanding == MAX_PENDING {
+            return Err("too many outstanding async host calls".into());
+        }
+        let id = budget
             .next_id
             .checked_add(1)
+            .filter(|id| *id < GUEST_ID_BIT)
             .ok_or("async request IDs exhausted")?;
-        self.next_id = id;
+        budget.next_id = id;
+        budget.outstanding += 1;
+        drop(budget);
         let (abort, registration) = AbortHandle::new_pair();
         self.outstanding.insert(id, abort);
         let operation: Operation = Box::pin(Abortable::new(
@@ -176,6 +255,21 @@ impl Inbox {
         ));
         self.queued.push((id, operation));
         Ok(id)
+    }
+
+    pub fn submit_resource_reply(
+        &mut self,
+        reply: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    ) -> Result<u64, String> {
+        let id = self.submit_fallible_reply(reply)?;
+        #[cfg(feature = "command")]
+        self.resource_bound.insert(id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "command")]
+    pub(crate) fn mark_resource_bound(&mut self, id: u64) {
+        self.resource_bound.insert(id);
     }
 
     pub fn is_pending(&self) -> bool {
@@ -207,19 +301,55 @@ impl Inbox {
     }
 
     pub fn cancel(&mut self, id: u64) {
+        #[cfg(feature = "command")]
+        self.resource_bound.remove(&id);
         if let Some(abort) = self.outstanding.remove(&id) {
+            {
+                let mut budget = self.budget.lock().unwrap();
+                budget.outstanding -= 1;
+                budget.guest_ids.remove(&id);
+            }
             abort.abort();
             self.queued.retain(|(queued_id, _)| *queued_id != id);
             self.cleanup.remove(&id);
         }
     }
 
-    pub(crate) fn clear(&mut self) {
-        for (_, abort) in self.outstanding.drain() {
-            abort.abort();
+    fn delivered(&mut self, id: u64) {
+        #[cfg(feature = "command")]
+        self.resource_bound.remove(&id);
+        if self.outstanding.remove(&id).is_some() {
+            let mut budget = self.budget.lock().unwrap();
+            budget.outstanding -= 1;
+            budget.guest_ids.remove(&id);
         }
+        if let Some(mut cleanup) = self.cleanup.remove(&id) {
+            cleanup.0.take();
+            if let Some(delivered) = cleanup.1.take() {
+                delivered();
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        {
+            let mut budget = self.budget.lock().unwrap();
+            budget.outstanding -= self.outstanding.len();
+            for (id, abort) in self.outstanding.drain() {
+                budget.guest_ids.remove(&id);
+                abort.abort();
+            }
+        }
+        #[cfg(feature = "command")]
+        self.resource_bound.clear();
         self.queued.clear();
         self.cleanup.clear();
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -348,15 +478,28 @@ impl PendingCalls {
     pub fn delivered(&mut self) {
         let mut inbox = self.inbox.lock().unwrap();
         for id in self.batch_ids.drain(..) {
-            inbox.outstanding.remove(&id);
-            if let Some(mut cleanup) = inbox.cleanup.remove(&id) {
-                cleanup.0.take();
-                if let Some(delivered) = cleanup.1.take() {
-                    delivered();
-                }
-            }
+            inbox.delivered(id);
         }
         self.batch.clear();
+    }
+
+    #[cfg(feature = "command")]
+    pub fn checkpoint_delivered(&mut self, ids: &[u64]) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        let before = self.batch_ids.len();
+        self.batch_ids.retain(|id| {
+            if ids.binary_search(id).is_ok() {
+                inbox.delivered(*id);
+                false
+            } else {
+                true
+            }
+        });
+        let changed = before != self.batch_ids.len();
+        if changed {
+            acknowledge_batch(&mut self.batch, ids);
+        }
+        changed
     }
 
     pub fn clear(&mut self) {
@@ -365,6 +508,39 @@ impl PendingCalls {
         self.batch.clear();
         self.batch_ids.clear();
         self.inbox.lock().unwrap().clear();
+    }
+
+    #[cfg(feature = "command")]
+    pub fn suspend(&mut self) -> Vec<u8> {
+        let batch = self.snapshot_batch();
+        self.clear();
+        batch
+    }
+
+    #[cfg(feature = "command")]
+    pub fn snapshot_batch(&self) -> Vec<u8> {
+        let mut batch: Vec<_> = [VERSION as u32, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut count = 0u32;
+        let mut offset = 8;
+        {
+            let inbox = self.inbox.lock().unwrap();
+            for id in &self.batch_ids {
+                let len =
+                    u32::from_le_bytes(self.batch[offset + 8..offset + 12].try_into().unwrap())
+                        as usize;
+                let end = offset + 12 + len;
+                if !inbox.resource_bound.contains(id) {
+                    batch.extend_from_slice(&self.batch[offset..end]);
+                    count += 1;
+                }
+                offset = end;
+            }
+        }
+        batch[4..8].copy_from_slice(&count.to_le_bytes());
+        batch
     }
 }
 
@@ -432,6 +608,114 @@ mod tests {
             .unwrap()
             .check_guest_ids(&[GUEST_ID_BIT + 1])
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "command")]
+    async fn guest_ids_share_capacity_but_keep_resource_cancellation_scoped() {
+        let parent = engine();
+        let mut child =
+            PendingCalls::new(Arc::new(Mutex::new(parent.inbox.lock().unwrap().child())));
+        let guest_id = GUEST_ID_BIT + 1;
+        {
+            let mut inbox = child.inbox.lock().unwrap();
+            let host_id = inbox
+                .submit_resource_reply(async { Ok(vec![0, 0, 0, 0, 0]) })
+                .unwrap();
+            inbox.bind_guest_id(host_id, guest_id);
+        }
+        {
+            let mut inbox = parent.inbox.lock().unwrap();
+            assert!(inbox.check_guest_ids(&[guest_id]).is_err());
+            inbox.cancel(guest_id);
+            assert!(inbox.check_guest_ids(&[guest_id]).is_err());
+        }
+        assert_eq!(
+            poll_fn(|cx| child.poll_batch(cx)).await.unwrap(),
+            Wake::Calls
+        );
+        assert_eq!(&child.batch()[8..16], &guest_id.to_le_bytes());
+        assert_eq!(child.snapshot_batch(), empty_batch());
+        child.clear();
+        parent
+            .inbox
+            .lock()
+            .unwrap()
+            .check_guest_ids(&[guest_id])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "command")]
+    async fn child_engines_poll_only_their_own_operations() {
+        let parent = engine();
+        let mut a = PendingCalls::new(Arc::new(Mutex::new(parent.inbox.lock().unwrap().child())));
+        let mut b = PendingCalls::new(Arc::new(Mutex::new(parent.inbox.lock().unwrap().child())));
+        let (send, receive) = futures::channel::oneshot::channel::<()>();
+        let b_id = b
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_reply(async move {
+                send.send(()).unwrap();
+                vec![0]
+            })
+            .unwrap();
+        let a_id = submit(&a, "a");
+        assert_ne!(a_id, b_id);
+        assert_eq!(poll_fn(|cx| a.poll_batch(cx)).await.unwrap(), Wake::Calls);
+        assert!(receive.now_or_never().is_none());
+        a.delivered();
+        b.inbox.lock().unwrap().cancel(b_id);
+        assert!(poll_fn(|cx| b.poll_batch(cx)).now_or_never().is_none());
+        assert_eq!(
+            parent
+                .inbox
+                .lock()
+                .unwrap()
+                .budget
+                .lock()
+                .unwrap()
+                .outstanding,
+            0
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "command")]
+    fn child_queues_share_capacity_and_release_it_exactly_once() {
+        let parent = engine();
+        let mut a = parent.inbox.lock().unwrap().child();
+        let mut b = a.child();
+        let mut first = 0;
+        for i in 0..MAX_PENDING {
+            let id = (if i % 2 == 0 { &mut a } else { &mut b })
+                .submit_reply(std::future::pending())
+                .unwrap();
+            if i == 0 {
+                first = id;
+            }
+        }
+        assert!(a.submit_reply(async { vec![0] }).is_err());
+        assert!(b.submit_reply(async { vec![0] }).is_err());
+        a.cancel(first);
+        a.cancel(first);
+        b.submit_reply(async { vec![0] }).unwrap();
+        assert!(a.submit_reply(async { vec![0] }).is_err());
+        drop(a);
+        drop(b);
+        let budget = parent.inbox.lock().unwrap().budget.clone();
+        assert_eq!(budget.lock().unwrap().outstanding, 0);
+        budget.lock().unwrap().next_id = u64::MAX;
+        assert!(
+            parent
+                .inbox
+                .lock()
+                .unwrap()
+                .submit_reply(async { vec![0] })
+                .is_err()
+        );
+        assert_eq!(budget.lock().unwrap().outstanding, 0);
     }
 
     #[tokio::test]
@@ -933,7 +1217,7 @@ mod tests {
         assert_eq!(engine.batch()[20], crate::HOST_CALL_ERR);
         engine.clear();
         assert!(!engine.is_pending());
-        let previous = engine.inbox.lock().unwrap().next_id;
+        let previous = engine.inbox.lock().unwrap().budget.lock().unwrap().next_id;
         assert!(submit(&engine, "next") > previous);
         engine.clear();
         let mut inbox = engine.inbox.lock().unwrap();
@@ -942,12 +1226,13 @@ mod tests {
             crate::closure_handler(|_| futures::future::ready(Ok(String::new())).boxed());
         assert!(inbox.submit("f".into(), String::new(), f.clone()).is_err());
         inbox.negotiated = true;
-        inbox.next_id = u64::MAX;
+        inbox.budget.lock().unwrap().next_id = u64::MAX;
         assert!(inbox.submit("f".into(), String::new(), f.clone()).is_err());
-        inbox.next_id = 0;
+        inbox.budget.lock().unwrap().next_id = 0;
         for id in 1..=MAX_PENDING as u64 {
             inbox.outstanding.insert(id, AbortHandle::new_pair().0);
         }
+        inbox.budget.lock().unwrap().outstanding = MAX_PENDING;
         assert!(inbox.submit("f".into(), String::new(), f).is_err());
     }
 
@@ -985,6 +1270,88 @@ mod tests {
         inbox.cancel(id);
         assert!(inbox.queued.is_empty());
         assert!(!inbox.is_pending());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "command")]
+    async fn checkpoint_acknowledges_only_selected_data_and_leaves_other_work() {
+        let mut engine = engine();
+        let first = submit(&engine, "first");
+        let second = submit(&engine, "second");
+        let resource = engine
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_resource_reply(async { Ok(vec![0, 0, 0, 0, 0]) })
+            .unwrap();
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        engine
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_reply(async move {
+                receiver.await.unwrap();
+                vec![0]
+            })
+            .unwrap();
+        assert_eq!(
+            poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
+            Wake::Calls
+        );
+        assert!(engine.checkpoint_delivered(&[first]));
+        assert!(!engine.checkpoint_delivered(&[first]));
+        let retained = engine.snapshot_batch();
+        assert_eq!(
+            batch_records(&retained)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [second]
+        );
+        assert!(engine.checkpoint_delivered(&[second]));
+        assert_eq!(engine.batch_ids, [resource]);
+        assert_eq!(engine.snapshot_batch(), empty_batch());
+        assert!(!sender.is_canceled());
+        assert!(engine.is_pending());
+        engine.delivered();
+        assert!(engine.is_pending());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "command")]
+    async fn suspend_preserves_completed_data_but_not_reset_socket_results() {
+        let mut engine = engine();
+        let kept = submit(&engine, "completed");
+        engine
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_resource_reply(async { Ok(vec![0, 0, 0, 0, 0]) })
+            .unwrap();
+        let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+        engine
+            .inbox
+            .lock()
+            .unwrap()
+            .submit_reply(async move {
+                receiver.await.unwrap();
+                vec![0]
+            })
+            .unwrap();
+        assert_eq!(
+            poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
+            Wake::Calls
+        );
+        assert_eq!(engine.batch_ids.len(), 2);
+        let batch = engine.snapshot_batch();
+        assert_eq!(u32::from_le_bytes(batch[4..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(batch[8..16].try_into().unwrap()), kept);
+        assert_eq!(&batch[20..], b"\0completed");
+        assert!(!sender.is_canceled());
+        assert!(engine.is_pending());
+        assert_eq!(engine.batch_ids.len(), 2);
+        assert_eq!(engine.suspend(), batch);
+        assert!(sender.is_canceled());
+        assert!(!engine.is_pending());
     }
 
     #[tokio::test]

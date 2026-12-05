@@ -15,6 +15,43 @@ fn python() -> SandboxBuilder {
         .echo_output(false)
 }
 
+#[test]
+fn snapshots_record_required_host_features() {
+    let mut sandbox = python().boot().unwrap();
+    for snapshot in [
+        sandbox.snapshot().unwrap(),
+        sandbox.snapshot_with_scratch_mb(256).unwrap(),
+    ] {
+        assert_eq!(
+            snapshot.metadata::<bool>("hluk.command-host").unwrap(),
+            cfg!(feature = "command").then_some(true)
+        );
+    }
+}
+
+#[cfg(not(feature = "command"))]
+#[test]
+fn command_dependent_snapshots_are_rejected_before_restore() {
+    let dir = common::temp_dir("command-disabled-snapshot");
+    let mut sandbox = python().boot().unwrap();
+    let snapshot = sandbox.snapshot().unwrap();
+    for namespace in ["hluk.commands", "hluk.command-host"] {
+        let marked = snapshot.with_metadata(namespace, &true).unwrap();
+        let error = SandboxBuilder::from_snapshot(marked.clone())
+            .boot()
+            .err()
+            .expect("command-dependent builder restore must fail");
+        assert!(error.to_string().contains("command feature"), "{error}");
+        let error = sandbox.restore(marked.clone()).unwrap_err();
+        assert!(error.to_string().contains("command feature"), "{error}");
+        hyperlight_unikraft::save_snapshot(&marked, dir.path()).unwrap();
+        let error = hyperlight_unikraft::load_snapshot(dir.path())
+            .err()
+            .expect("command-dependent disk snapshot must fail");
+        assert!(error.to_string().contains("command feature"), "{error}");
+    }
+}
+
 fn script() -> String {
     format!(
         r#"{}
