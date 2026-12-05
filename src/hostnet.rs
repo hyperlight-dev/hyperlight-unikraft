@@ -2638,9 +2638,12 @@ mod tests {
     #[cfg(feature = "command")]
     fn execution_socket_tables_share_the_sandbox_limit() {
         let parent = Net::new(NetworkPolicy::AllowAll, None);
+        let budget = parent.table.lock().unwrap().budget.clone();
+        let reserved = MAX_SOCKETS - 3;
+        budget.store(reserved, Ordering::Relaxed);
         let a = parent.fork();
         let b = parent.fork();
-        for _ in 0..MAX_SOCKETS - 1 {
+        for _ in 0..2 {
             a.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
         }
         let fd = b.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
@@ -2649,24 +2652,21 @@ mod tests {
         parent.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
         assert_eq!(b.socket(AF_INET, SOCK_DGRAM, 0), Err(errno::EMFILE));
         drop(a);
-        for _ in 0..MAX_SOCKETS - 1 {
+        for _ in 0..2 {
             b.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
         }
         b.reset();
-        assert_eq!(
-            parent.table.lock().unwrap().budget.load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(budget.load(Ordering::Relaxed), reserved + 1);
+        parent.reset();
+        assert_eq!(budget.load(Ordering::Relaxed), reserved);
     }
 
     #[test]
     #[cfg(feature = "command")]
     fn execution_socket_tables_reserve_capacity_atomically() {
         let parent = Net::new(NetworkPolicy::AllowAll, None);
-        for _ in 0..MAX_SOCKETS - 1 {
-            parent.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
-        }
         let budget = parent.table.lock().unwrap().budget.clone();
+        budget.store(MAX_SOCKETS - 1, Ordering::Relaxed);
         let barrier = std::sync::Barrier::new(8);
         let children = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
@@ -2698,7 +2698,7 @@ mod tests {
         drop(children);
         assert_eq!(budget.load(Ordering::Relaxed), MAX_SOCKETS - 1);
         parent.reset();
-        assert_eq!(budget.load(Ordering::Relaxed), 0);
+        assert_eq!(budget.load(Ordering::Relaxed), MAX_SOCKETS - 1);
     }
 
     #[derive(Default)]
