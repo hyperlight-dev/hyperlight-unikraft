@@ -1119,9 +1119,14 @@ impl Command {
     /// commands remain owned by the sandbox while parked. Dropping a child kills it.
     /// Waits for lifecycle and VM access. Cancelling while waiting launches nothing.
     pub async fn spawn(&mut self) -> Result<Child> {
+        self.spawn_with_stdio(self.stdio).await
+    }
+
+    /// Launch with per-call stream defaults without mutating this reusable builder.
+    async fn spawn_with_stdio(&self, stdio: [Stdio; 3]) -> Result<Child> {
         let source = self.sandbox.clone();
         Coordinator::retry(&source, |coordinator, attempt| {
-            self.spawn_once(coordinator, attempt)
+            self.spawn_once(coordinator, attempt, stdio)
         })
         .await
     }
@@ -1130,10 +1135,11 @@ impl Command {
         &self,
         coordinator: &Arc<Coordinator>,
         attempt: &mut Attempt<'_>,
+        stdio: [Stdio; 3],
     ) -> Result<Child> {
         let _transition = coordinator.transition(attempt)?;
         coordinator.failure()?;
-        if !matches!(self.stdio[0], Stdio::Null | Stdio::Piped) {
+        if !matches!(stdio[0], Stdio::Null | Stdio::Piped) {
             return Err(Error::Wait(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "head, tail and unbounded pipes are only supported for stdout/stderr",
@@ -1189,7 +1195,7 @@ impl Command {
             "0".to_owned(),
             self.args.len().to_string(),
             env.len().to_string(),
-            self.stdio
+            stdio
                 .iter()
                 .enumerate()
                 .fold(0u8, |bits, (i, mode)| {
@@ -1215,14 +1221,14 @@ impl Command {
         let (id, execution) = coordinator.executions.create(
             &sandbox.config.async_inbox,
             sandbox.config.net.as_ref(),
-            self.stdio.map(|mode| mode != Stdio::Null),
+            stdio.map(|mode| mode != Stdio::Null),
             CommandMetadata {
                 name: self.name.clone(),
                 program: self.program.clone(),
                 args: self.args.clone(),
                 cwd: self.cwd.clone(),
                 env,
-                stdio: self.stdio,
+                stdio,
             },
         )?;
         fields[1] = id.to_string();
@@ -1245,17 +1251,19 @@ impl Command {
 
     /// Capture stdout and stderr while waiting, closing stdin.
     ///
-    /// Null outputs become piped; other output modes are preserved. Collection
+    /// Null outputs become piped for this call only; the builder is unchanged.
+    /// Other output modes are preserved. Collection
     /// drains concurrently and is unbounded, even for head/tail pipes. To retain
     /// only a bounded head/tail, spawn, wait without draining, then read the pipes
     /// while keeping the child alive.
     pub async fn output(&mut self) -> Result<Output> {
-        for mode in &mut self.stdio[1..] {
+        let mut stdio = self.stdio;
+        for mode in &mut stdio[1..] {
             if *mode == Stdio::Null {
                 *mode = Stdio::Piped;
             }
         }
-        self.spawn().await?.wait_with_output().await
+        self.spawn_with_stdio(stdio).await?.wait_with_output().await
     }
 
     /// Launch and wait for root exit and command cleanup.

@@ -150,6 +150,28 @@ async fn output_modes_complete_without_readers_and_preserve_drop_counts() {
 }
 
 #[tokio::test]
+async fn output_capture_defaults_do_not_change_later_launches() {
+    // Both completed and cancelled captures must leave reusable builders unchanged.
+    let sandbox = builder().boot_commands().unwrap();
+    for cancel in [false, true] {
+        let mut command = sandbox.command("/mnt/bin/command");
+        command.arg("large");
+        if cancel {
+            assert!(command.output().now_or_never().is_none());
+        } else {
+            assert!(command.output().await.unwrap().status.success());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), command.status())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test]
 async fn output_preserves_configured_modes_and_rejects_output_only_stdin() {
     // The output helper must respect explicit policies, without allowing them on stdin.
     let sandbox = builder().boot_commands().unwrap();
