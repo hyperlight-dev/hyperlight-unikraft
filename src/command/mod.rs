@@ -1615,7 +1615,7 @@ impl Coordinator {
             Err(TryLockError::Poisoned(error)) => panic!("{error}"),
         };
         attempt.acquired();
-        let result = self.poll_locked(execution, generation, cx, &mut calls);
+        let result = self.poll_locked(execution, generation, cx, &mut calls, subscription);
         if execution.done.load(std::sync::atomic::Ordering::Relaxed)
             || self.state.failure.lock().unwrap().is_some()
         {
@@ -1646,6 +1646,7 @@ impl Coordinator {
         generation: u64,
         cx: &mut Context<'_>,
         calls: &mut async_calls::PendingCalls,
+        subscription: &mut Option<Subscription>,
     ) -> Poll<Result<()>> {
         if execution.done.load(Ordering::Relaxed) {
             calls.clear();
@@ -1681,19 +1682,20 @@ impl Coordinator {
             }
             Poll::Ready(Ok(wake)) => wake,
         };
-        let mut sandbox = match self.sandbox.try_lock() {
-            Ok(sandbox) => NotifyingGuard {
-                guard: Some(sandbox),
-                wake: &self.state.vm,
-            },
-            Err(TryLockError::WouldBlock) => {
+        let mut attempt = Attempt {
+            waker: cx.waker(),
+            subscription,
+        };
+        let mut sandbox = match self.try_sandbox(&mut attempt) {
+            Ok(sandbox) => sandbox,
+            Err(Error::Wait(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                 // Prepared call batches stay in the engine until delivered.
                 if wake == async_calls::Wake::Timer {
                     calls.set_timer(Some(std::time::Instant::now()));
                 }
                 return Poll::Pending;
             }
-            Err(TryLockError::Poisoned(error)) => panic!("{error}"),
+            Err(error) => return Poll::Ready(Err(error)),
         };
         // A concurrent kill may have completed while host futures were polled.
         if execution.done.load(Ordering::Relaxed) {
@@ -2303,5 +2305,57 @@ mod driver_tests {
             if error.kind() == io::ErrorKind::AlreadyExists));
         assert!(wakes.0.load(Ordering::Relaxed) > 0);
         child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader C fixtures"]
+    async fn invalid_spawn_releases_vm_and_wakes_a_ready_child() {
+        use futures::FutureExt;
+        use std::time::{Duration, Instant};
+
+        let sandbox = builder()
+            .host_function("gate", |_| Ok("done".into()))
+            .boot_commands()
+            .unwrap();
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .args(["host", "[]"])
+            .spawn()
+            .await
+            .unwrap();
+        // Stop the invalid launch after VM acquisition, before its validation error.
+        let env = sandbox.0.sandbox.lock().unwrap().config.env_str.clone();
+        let held_env = env.lock().unwrap();
+        let mut invalid = sandbox.command("relative");
+        let launch = std::thread::spawn(move || invalid.spawn().now_or_never().unwrap());
+        let started = Instant::now();
+        let held_vm = loop {
+            if matches!(sandbox.0.sandbox.try_lock(), Err(TryLockError::WouldBlock)) {
+                break true;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        let wakes = Arc::new(WakeCount::default());
+        let waker = futures::task::waker(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = Box::pin(child.wait());
+        let pending = wait.as_mut().poll(&mut cx).is_pending();
+        wakes.0.store(0, Ordering::Relaxed);
+        drop(held_env);
+        let result = launch.join().unwrap();
+        assert!(held_vm && pending);
+        assert!(matches!(result, Err(Error::Wait(error))
+            if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
     }
 }
