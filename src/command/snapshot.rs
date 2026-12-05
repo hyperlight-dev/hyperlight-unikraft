@@ -212,35 +212,60 @@ fn copy_blobs(source: &Path, dest: &Path) -> Result<()> {
         fs::read_dir(source).map_err(|error| new_error!("list snapshot blobs: {}", error))?
     {
         let entry = entry.map_err(|error| new_error!("read snapshot blob entry: {}", error))?;
-        if !entry
-            .file_type()
-            .map_err(|error| new_error!("stat snapshot blob: {}", error))?
-            .is_file()
-        {
-            return Err(new_error!("snapshot blob is not a regular file").into());
-        }
-        let target = dest.join(entry.file_name());
-        match fs::hard_link(entry.path(), &target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                tracing::debug!(%error, "hard link unavailable; copying snapshot blob");
-                let mut temp = tempfile::NamedTempFile::new_in(dest)
-                    .map_err(|error| new_error!("create snapshot blob copy: {}", error))?;
-                let mut source = File::open(entry.path())
-                    .map_err(|error| new_error!("open snapshot blob: {}", error))?;
-                std::io::copy(&mut source, &mut temp)
-                    .and_then(|_| temp.as_file().sync_all())
-                    .map_err(|error| new_error!("copy snapshot blob: {}", error))?;
-                match temp.persist_noclobber(target) {
-                    Ok(_) => {}
-                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(new_error!("publish snapshot blob copy: {}", error).into());
-                    }
+        copy_blob(&entry.path(), &dest.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), all(test, feature = "command")))]
+fn copy_blob(source: &Path, target: &Path) -> Result<()> {
+    if !fs::symlink_metadata(source)
+        .map_err(|error| new_error!("stat snapshot blob: {}", error))?
+        .is_file()
+    {
+        return Err(new_error!("snapshot blob is not a regular file").into());
+    }
+    match fs::hard_link(source, target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            tracing::debug!(%error, "hard link unavailable; copying snapshot blob");
+            let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap())
+                .map_err(|error| new_error!("create snapshot blob copy: {}", error))?;
+            let mut source =
+                File::open(source).map_err(|error| new_error!("open snapshot blob: {}", error))?;
+            std::io::copy(&mut source, &mut temp)
+                .and_then(|_| temp.as_file().sync_all())
+                .map_err(|error| new_error!("copy snapshot blob: {}", error))?;
+            match temp.persist_noclobber(target) {
+                Ok(_) => {}
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(new_error!("publish snapshot blob copy: {}", error).into());
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), all(test, feature = "command")))]
+fn copy_selected_blobs(
+    source: &Path,
+    dest: &Path,
+    original: &Value,
+    manifest: &Value,
+) -> Result<()> {
+    fs::create_dir_all(dest.join("blobs/sha256"))
+        .map_err(|error| new_error!("create snapshot blob view: {}", error))?;
+    for descriptor in std::iter::once(original)
+        .chain(std::iter::once(&manifest["config"]))
+        .chain(manifest["layers"].as_array().unwrap())
+    {
+        copy_blob(
+            &blob_path(source, descriptor)?,
+            &blob_path(dest, descriptor)?,
+        )?;
     }
     Ok(())
 }
@@ -319,6 +344,8 @@ pub fn save_command_snapshot(snapshot: &CommandSnapshot, dir: impl AsRef<Path>) 
 /// selects the original Hyperlight manifest; the added layers are validated and
 /// consumed by this wrapper. Host functions, mounts and policy must be supplied
 /// again. Only load trusted layouts, and keep source blobs intact while in use.
+/// On non-Unix hosts, only the selected guest manifest and its config and layers
+/// are linked or copied into the private view, not unrelated tags or old saves.
 pub fn load_command_snapshot(dir: impl AsRef<Path>) -> Result<CommandSnapshot> {
     let dir = dir.as_ref();
     let tag = crate::snapshot_reference(dir)?;
@@ -380,7 +407,10 @@ pub fn load_command_snapshot(dir: impl AsRef<Path>) -> Result<CommandSnapshot> {
         tempfile::tempdir()
             .map_err(|error| new_error!("create snapshot loading view: {}", error))?,
     );
+    #[cfg(unix)]
     blob_view(dir, view.path())?;
+    #[cfg(not(unix))]
+    copy_selected_blobs(dir, view.path(), &original, &base)?;
     atomic_write(
         &view.path().join("oci-layout"),
         &read_bounded(&dir.join("oci-layout"), JSON_LIMIT)?,
@@ -824,6 +854,43 @@ mod tests {
         fs::create_dir(source.path().join("not-a-blob")).unwrap();
         let dest = tempfile::tempdir().unwrap();
         assert!(copy_blobs(source.path(), dest.path()).is_err());
+    }
+
+    #[test]
+    fn portable_loading_view_copies_only_selected_guest_dependencies() {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("blobs/sha256")).unwrap();
+        let config = put_blob(source.path(), b"config", "config").unwrap();
+        let layer = put_blob(source.path(), b"memory", "memory").unwrap();
+        let manifest = json!({"schemaVersion": 2, "config": config, "layers": [layer]});
+        let original = put_blob(
+            source.path(),
+            &json_bytes(&manifest, None).unwrap(),
+            MANIFEST_MEDIA,
+        )
+        .unwrap();
+        let unrelated = put_blob(source.path(), b"old save", STATE_MEDIA).unwrap();
+        fs::create_dir(source.path().join("blobs/sha256/unrelated-directory")).unwrap();
+
+        copy_selected_blobs(source.path(), dest.path(), &original, &manifest).unwrap();
+        assert_eq!(
+            fs::read_dir(dest.path().join("blobs/sha256"))
+                .unwrap()
+                .count(),
+            3
+        );
+        for descriptor in [&original, &config, &layer] {
+            assert_eq!(
+                read_blob(dest.path(), descriptor, None).unwrap(),
+                read_blob(source.path(), descriptor, None).unwrap()
+            );
+        }
+        assert!(!blob_path(dest.path(), &unrelated).unwrap().exists());
+
+        fs::remove_file(blob_path(source.path(), &layer).unwrap()).unwrap();
+        let missing = tempfile::tempdir().unwrap();
+        assert!(copy_selected_blobs(source.path(), missing.path(), &original, &manifest).is_err());
     }
 
     #[test]
