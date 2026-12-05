@@ -1918,6 +1918,16 @@ async fn lifecycle_flags_belong_to_the_observed_snapshot_incarnation() {
     sandbox.restore(&snapshot).await.unwrap();
     let restored = sandbox.children().into_iter().last().unwrap();
     assert!(restored.parked() && !restored.completed());
+    assert!(
+        matches!(info.restore().await, Err(hyperlight_unikraft::Error::Wait(error))
+        if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    sandbox.restore(&snapshot).await.unwrap();
+    assert!(
+        matches!(restored.restore().await, Err(hyperlight_unikraft::Error::Wait(error))
+        if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    let restored = sandbox.children().into_iter().last().unwrap();
     child.kill().await.unwrap();
     assert!(!restored.completed());
     assert_eq!(child.try_wait().unwrap().unwrap().signal(), Some(9));

@@ -230,11 +230,12 @@ impl ChildInfo {
     /// Rechecks the current state rather than relying on a prior status read.
     /// Waits for in-flight operations; fails if a driving handle still exists,
     /// the command has completed, or the sandbox has been dropped.
+    /// Returns `NotFound` if snapshot restoration replaced this execution.
     /// Previously taken pipe handles remain invalid; the returned child owns new
     /// handles to the preserved streams. Resources are reconstructed when first driven.
     pub async fn restore(&self) -> Result<Child> {
         Coordinator::retry(&self.sandbox, |coordinator, attempt| {
-            coordinator.restore_child(self.execution_id, attempt)
+            coordinator.restore_child(self.execution_id, &self.completed, attempt)
         })
         .await
     }
@@ -1306,16 +1307,21 @@ impl Coordinator {
     fn restore_child(
         self: &Arc<Self>,
         id: ExecutionId,
+        completed: &Arc<AtomicBool>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Child> {
         let _transition = self.transition(attempt)?;
         self.failure()?;
-        let execution = self.executions.get(id.0).ok_or_else(|| {
-            Error::Wait(io::Error::new(
-                io::ErrorKind::NotFound,
-                "unknown command execution",
-            ))
-        })?;
+        let execution = self
+            .executions
+            .get(id.0)
+            .filter(|execution| Arc::ptr_eq(&execution.done, completed))
+            .ok_or_else(|| {
+                Error::Wait(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "command execution is no longer present",
+                ))
+            })?;
         attempt.watch(&self.state.activity);
         if execution.kill_requested.load(Ordering::Relaxed) {
             return Err(Error::Wait(io::Error::new(
