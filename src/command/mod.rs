@@ -1820,6 +1820,19 @@ impl Child {
     pub fn id(&self) -> Option<u32> {
         self.execution.process.lock().unwrap().pid
     }
+
+    /// Host address of this execution's TCP listener on the guest's `port`.
+    ///
+    /// With [`crate::SandboxBuilder::redirect_listeners`], this is the redirected
+    /// address and host-selected port. Different commands can use the same guest
+    /// port and receive distinct host addresses. Returns `None` until the command
+    /// listens or after its listener closes. This does not drive guest work;
+    /// after restoring a parked command, poll its wait to rebuild listeners and
+    /// then query their new addresses.
+    pub fn listen_addr(&self, port: u16) -> Option<std::net::SocketAddr> {
+        self.execution.net.listen_addr(port)
+    }
+
     /// Observe command completion without driving guest work.
     ///
     /// Returns the root's status only after descendant and worker cleanup,

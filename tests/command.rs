@@ -3360,6 +3360,46 @@ async fn missing_executable_is_an_error_not_an_exit_code() {
 }
 
 #[tokio::test]
+async fn redirected_command_listeners_have_execution_scoped_addresses() {
+    // The same guest port must resolve to independently connectable command listeners.
+    const PORT: u16 = 12345;
+    let sandbox = builder()
+        .listen_ports(hyperlight_unikraft::ListenPorts::from_ports([PORT]))
+        .redirect_listeners(std::net::Ipv4Addr::LOCALHOST)
+        .host_function("gate", |_| Ok(String::new()))
+        .boot_commands()
+        .unwrap();
+    let mut listeners = Vec::new();
+    for _ in 0..2 {
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .args(["park-listener", &PORT.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .await
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        read_while_running(&mut child, &mut stdout, &mut [0; 6]).await;
+        let address = child.listen_addr(PORT).unwrap();
+        assert!(address.ip().is_loopback());
+        assert_eq!(child.listen_addr(PORT + 1), None);
+        child.stdout = Some(stdout);
+        listeners.push((child, address));
+    }
+    assert_ne!(listeners[0].1, listeners[1].1);
+    for (mut child, address) in listeners {
+        let (connection, status) = tokio::time::timeout(Duration::from_secs(5), async {
+            futures::join!(tokio::net::TcpStream::connect(address), child.wait())
+        })
+        .await
+        .unwrap();
+        connection.unwrap();
+        assert!(status.unwrap().success());
+        assert_eq!(child.listen_addr(PORT), None);
+    }
+}
+
+#[tokio::test]
 async fn failed_spawn_does_not_leave_an_unowned_driving_handle() {
     // Cancel inside CommandSpawn, after registration but before a child can be returned.
     use tracing_subscriber::{Layer, layer::Context, prelude::*};

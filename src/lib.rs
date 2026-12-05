@@ -2829,6 +2829,8 @@ impl<Mode> SandboxBuilder<Mode> {
     /// `0.0.0.0:80` is reachable at `ip` only, and two sandboxes restored
     /// from one snapshot each get a port of their own.
     /// [`AppSandbox::listen_addr`] says where the guest's port is.  The
+    /// command API exposes the same lookup on each child handle, so commands
+    /// sharing a guest port remain distinguishable. The
     /// guest still sees the address it bound (`getsockname`), for the
     /// listener and the connections it accepts, and its port must still
     /// be in [`listen_ports`](Self::listen_ports).  Applies only with a
