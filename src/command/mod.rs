@@ -788,6 +788,51 @@ struct NotifyingGuard<'a, T> {
     wake: &'a WakeSet,
 }
 
+/// A command resource lock with notifications restricted to its availability waiters.
+pub(crate) struct NotifyingMutex<T> {
+    mutex: Mutex<T>,
+    available: Arc<WakeSet>,
+}
+
+impl<T> NotifyingMutex<T> {
+    /// Create an unlocked resource with an independent availability wake source.
+    fn new(value: T) -> Self {
+        Self {
+            mutex: Mutex::new(value),
+            available: Arc::default(),
+        }
+    }
+
+    /// Attach an unlock notification to an acquired or poisoned resource guard.
+    fn guard<'a>(&'a self, guard: MutexGuard<'a, T>) -> NotifyingGuard<'a, T> {
+        NotifyingGuard {
+            guard: Some(guard),
+            wake: &self.available,
+        }
+    }
+
+    /// Acquire the resource, preserving poisoning and notifying only after unlock.
+    fn lock(&self) -> std::sync::LockResult<NotifyingGuard<'_, T>> {
+        self.mutex
+            .lock()
+            .map(|guard| self.guard(guard))
+            .map_err(|error| std::sync::PoisonError::new(self.guard(error.into_inner())))
+    }
+
+    /// Attempt resource access without blocking, retaining unlock notification on errors.
+    fn try_lock(&self) -> std::sync::TryLockResult<NotifyingGuard<'_, T>> {
+        self.mutex
+            .try_lock()
+            .map(|guard| self.guard(guard))
+            .map_err(|error| match error {
+                TryLockError::WouldBlock => TryLockError::WouldBlock,
+                TryLockError::Poisoned(error) => TryLockError::Poisoned(
+                    std::sync::PoisonError::new(self.guard(error.into_inner())),
+                ),
+            })
+    }
+}
+
 impl<T> Deref for NotifyingGuard<'_, T> {
     type Target = T;
     /// Borrow the protected value while retaining the availability-notifying guard.
@@ -1337,6 +1382,7 @@ impl Coordinator {
                 "a dropped command is awaiting termination",
             )));
         }
+        attempt.watch(&execution.calls.available);
         let mut calls = match execution.calls.try_lock() {
             Ok(calls) => calls,
             Err(TryLockError::WouldBlock) => {
@@ -1542,6 +1588,7 @@ impl Coordinator {
         execution: &Arc<Execution>,
         generation: u64,
         cx: &mut Context<'_>,
+        subscription: &mut Option<Subscription>,
     ) -> Poll<Result<()>> {
         let _cleanup = CleanupGuard {
             coordinator: self,
@@ -1557,11 +1604,17 @@ impl Coordinator {
         if let Err(error) = execution.check() {
             return Poll::Ready(Err(error));
         }
+        let mut attempt = Attempt {
+            waker: cx.waker(),
+            subscription,
+        };
+        attempt.watch(&execution.calls.available);
         let mut calls = match execution.calls.try_lock() {
             Ok(calls) => calls,
             Err(TryLockError::WouldBlock) => return Poll::Pending,
             Err(TryLockError::Poisoned(error)) => panic!("{error}"),
         };
+        attempt.acquired();
         let result = self.poll_locked(execution, generation, cx, &mut calls);
         if execution.done.load(std::sync::atomic::Ordering::Relaxed)
             || self.state.failure.lock().unwrap().is_some()
@@ -1575,8 +1628,8 @@ impl Coordinator {
             execution.park(&mut calls);
             state = execution.driving.lock().unwrap();
         }
-        drop(calls);
         drop(state);
+        drop(calls);
         if result.is_ready() {
             self.executions.wake_all();
         }
@@ -1882,7 +1935,9 @@ impl Child {
     pub async fn wait(&mut self) -> Result<ExitStatus> {
         self.stdin.take();
         let subscription = self.execution.wake.subscribe();
+        let mut blocked = None;
         poll_fn(|cx| {
+            blocked.take();
             subscription.register(cx.waker());
             let Some(coordinator) = self.coordinator.upgrade() else {
                 return Poll::Ready(Ok(self.terminated_status()));
@@ -1890,7 +1945,8 @@ impl Child {
             if let Some(status) = self.try_wait()? {
                 return Poll::Ready(Ok(status));
             }
-            if let Poll::Ready(Err(error)) = coordinator.poll(&self.execution, self.generation, cx)
+            if let Poll::Ready(Err(error)) =
+                coordinator.poll(&self.execution, self.generation, cx, &mut blocked)
             {
                 return Poll::Ready(Err(error));
             }
@@ -2183,5 +2239,69 @@ impl tokio::io::AsyncWrite for ChildStdin {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         AsyncWrite::poll_close(self, cx)
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn builder() -> crate::SandboxBuilder {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("build-elfloader");
+        crate::SandboxBuilder::from_initrd(root.join("c-rootfs.cpio"))
+            .mount(crate::Mount::ro(root.join("bins/c"), "/mnt/bin"))
+            .scratch_mb(128)
+            .echo_output(false)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader C fixtures"]
+    async fn child_wait_retries_only_after_call_engine_release() {
+        let sandbox = builder()
+            .async_host_function("gate", |_| std::future::pending())
+            .boot_commands()
+            .unwrap();
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .args(["host", "[]"])
+            .spawn()
+            .await
+            .unwrap();
+        let execution = child.execution.clone();
+        let wakes = Arc::new(WakeCount::default());
+        let waker = futures::task::waker(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = Box::pin(child.wait());
+        for _ in 0..8 {
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            if wakes.0.swap(0, Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+        let calls = execution.calls.lock().unwrap();
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        drop(calls);
+        assert!(wakes.0.swap(0, Ordering::Relaxed) > 0);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        drop(wait);
+        let released = execution.calls.available.subscribe();
+        released.register(&waker);
+        let info = sandbox.children().into_iter().next().unwrap();
+        assert!(matches!(info.restore().await, Err(Error::Wait(error))
+            if error.kind() == io::ErrorKind::AlreadyExists));
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        child.kill().await.unwrap();
     }
 }
