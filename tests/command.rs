@@ -3338,6 +3338,52 @@ async fn missing_executable_is_an_error_not_an_exit_code() {
 }
 
 #[tokio::test]
+async fn failed_spawn_does_not_leave_an_unowned_driving_handle() {
+    // Cancel inside CommandSpawn, after registration but before a child can be returned.
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    struct CancelEntry(Box<dyn Fn() + Send + Sync>);
+    impl<S: tracing::Subscriber> Layer<S> for CancelEntry {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: Context<'_, S>,
+        ) {
+            if attrs.metadata().name() == "write_guest_function_call" {
+                (self.0)();
+            }
+        }
+    }
+    let handle = Arc::new(Mutex::new(None));
+    let interrupt = handle.clone();
+    let sandbox = builder()
+        .on_interrupt_handle(move |value| *interrupt.lock().unwrap() = Some(value))
+        .boot_commands()
+        .unwrap();
+    let result = tracing::subscriber::with_default(
+        tracing_subscriber::registry().with(CancelEntry(Box::new(move || {
+            handle.lock().unwrap().as_ref().unwrap().kill();
+        }))),
+        || {
+            sandbox
+                .command("/mnt/bin/command")
+                .args(["sleep", "60000", "cancelled"])
+                .spawn()
+                .now_or_never()
+                .unwrap()
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(hyperlight_unikraft::Error::Hyperlight(
+            hyperlight_host::HyperlightError::ExecutionCanceledByHost()
+        ))
+    ));
+    assert!(sandbox.children().iter().all(|entry| entry.parked()));
+}
+
+#[tokio::test]
 async fn completed_contexts_do_not_exhaust_the_live_execution_limit() {
     // Retaining completed handles must not consume live-execution slots.
     let sandbox = builder().boot_commands().unwrap();

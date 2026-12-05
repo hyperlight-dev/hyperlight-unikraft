@@ -1237,8 +1237,8 @@ impl Command {
         let result = coordinator.entered(result);
         drop(sandbox);
         coordinator.executions.wake_all();
-        result?;
         let child = Child::new(coordinator.clone(), execution, 1);
+        result?;
         child.try_wait()?;
         Ok(child)
     }
