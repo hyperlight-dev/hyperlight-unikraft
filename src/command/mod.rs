@@ -831,6 +831,11 @@ impl<T> NotifyingMutex<T> {
                 ),
             })
     }
+
+    /// Access an exclusively owned resource during construction or restoration.
+    fn get_mut(&mut self) -> std::sync::LockResult<&mut T> {
+        self.mutex.get_mut()
+    }
 }
 
 impl<T> Deref for NotifyingGuard<'_, T> {
@@ -919,14 +924,17 @@ impl CommandSandbox {
             let (result, files) = {
                 let mut sandbox = self.0.try_sandbox(attempt)?;
                 let inbox = sandbox.config.async_inbox.clone();
-                attempt.watch(&self.0.state.activity);
-                let result = self.0.executions.snapshot(&inbox, &mut sandbox);
+                let result = self.0.executions.snapshot(&inbox, &mut sandbox, attempt);
                 (result, sandbox.snapshot_files.clone())
             };
-            // Polls that encountered our locks must get another chance to run.
-            for execution in self.0.executions.list() {
-                execution.pipes[0].notify();
-                execution.wake.notify();
+            // Only checkpoint progress can change stream or guest readiness.
+            if !matches!(&result, Err(Error::Wait(error))
+                if error.kind() == io::ErrorKind::WouldBlock)
+            {
+                for execution in self.0.executions.list() {
+                    execution.pipes[0].notify();
+                    execution.wake.notify();
+                }
             }
             let (executions, guest) = result?;
             Ok(CommandSnapshot {
@@ -2264,6 +2272,57 @@ mod driver_tests {
             .mount(crate::Mount::ro(root.join("bins/c"), "/mnt/bin"))
             .scratch_mb(128)
             .echo_output(false)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a hypervisor and build-elfloader C fixtures"]
+    async fn contended_capture_does_not_ping_pong_with_empty_pipe_readers() {
+        let sandbox = builder().boot_commands().unwrap();
+        let mut child = sandbox
+            .command("/mnt/bin/command")
+            .arg("echo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .await
+            .unwrap();
+        let execution = child.execution.clone();
+        let reader_wakes = Arc::new(WakeCount::default());
+        let reader_waker = futures::task::waker(reader_wakes.clone());
+        let mut reader_cx = Context::from_waker(&reader_waker);
+        let mut bytes = [0];
+        let mut read = Box::pin(child.stdout.as_mut().unwrap().read(&mut bytes));
+        assert!(read.as_mut().poll(&mut reader_cx).is_pending());
+        let capture_wakes = Arc::new(WakeCount::default());
+        let capture_waker = futures::task::waker(capture_wakes.clone());
+        let mut capture_cx = Context::from_waker(&capture_waker);
+        let mut capture = Box::pin(sandbox.snapshot());
+        let calls = execution.calls.lock().unwrap();
+        let capture_pending = capture.as_mut().poll(&mut capture_cx).is_pending();
+        let reader_wake_count = reader_wakes.0.load(Ordering::Relaxed);
+        let read_pending = read.as_mut().poll(&mut reader_cx).is_pending();
+        let capture_wake_count = capture_wakes.0.load(Ordering::Relaxed);
+        drop(calls);
+        assert!(capture_pending && read_pending);
+        assert_eq!(reader_wake_count, 0);
+        assert_eq!(capture_wake_count, 0);
+        assert!(capture_wakes.0.load(Ordering::Relaxed) > 0);
+        capture.await.unwrap();
+        drop(read);
+
+        // Contention on the driving gate also waits for that gate, not unrelated activity.
+        capture_wakes.0.store(0, Ordering::Relaxed);
+        let driving = execution.driving.lock().unwrap();
+        let mut capture = Box::pin(sandbox.snapshot());
+        let pending = capture.as_mut().poll(&mut capture_cx).is_pending();
+        sandbox.0.state.activity.notify();
+        execution.wake.notify();
+        let wake_count = capture_wakes.0.load(Ordering::Relaxed);
+        drop(driving);
+        assert!(pending);
+        assert_eq!(wake_count, 0);
+        assert!(capture_wakes.0.load(Ordering::Relaxed) > 0);
+        capture.await.unwrap();
     }
 
     #[tokio::test]

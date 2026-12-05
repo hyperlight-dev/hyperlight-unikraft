@@ -84,7 +84,7 @@ impl ArcWake for WakeSet {
 pub(crate) struct Execution {
     pub id: u64,
     pub command: CommandMetadata,
-    pub driving: Mutex<DrivingState>,
+    pub driving: super::NotifyingMutex<DrivingState>,
     pub needs_restore: AtomicBool,
     pub kill_requested: AtomicBool,
     pub failure: Mutex<Option<String>>,
@@ -304,15 +304,17 @@ impl Executions {
     /// The caller holds the VM and lifecycle locks. Holds every call engine and
     /// driving gate through capture, returning `WouldBlock` rather than waiting
     /// for an active driver or pipe operation. Does not drive guest commands.
-    pub fn snapshot(
+    pub(super) fn snapshot(
         &self,
         inbox: &Arc<Mutex<async_calls::Inbox>>,
         sandbox: &mut crate::AppSandbox,
+        attempt: &mut super::Attempt<'_>,
     ) -> crate::Result<(ExecutionSnapshot, Arc<crate::Snapshot>)> {
         let entries = self.list();
         let mut calls = Vec::with_capacity(entries.len());
         let mut driving = Vec::with_capacity(entries.len());
         for entry in &entries {
+            attempt.watch(&entry.calls.available);
             calls.push(match entry.calls.try_lock() {
                 Ok(calls) => calls,
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -323,6 +325,8 @@ impl Executions {
                 }
                 Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
             });
+            attempt.acquired();
+            attempt.watch(&entry.driving.available);
             driving.push(match entry.driving.try_lock() {
                 Ok(state) => state,
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -333,15 +337,17 @@ impl Executions {
                 }
                 Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
             });
+            attempt.acquired();
         }
-        if entries
-            .iter()
-            .any(|entry| entry.kill_requested.load(Ordering::Relaxed))
-        {
-            return Err(Error::Wait(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "a dropped command is awaiting termination",
-            )));
+        for entry in &entries {
+            attempt.watch(&entry.wake);
+            if entry.kill_requested.load(Ordering::Relaxed) {
+                return Err(Error::Wait(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a dropped command is awaiting termination",
+                )));
+            }
+            attempt.acquired();
         }
         let retained: Vec<_> = calls
             .iter()
@@ -1250,7 +1256,7 @@ impl Execution {
         Self {
             id,
             command,
-            driving: Mutex::new(DrivingState {
+            driving: super::NotifyingMutex::new(DrivingState {
                 parked: Arc::new(AtomicBool::new(false)),
                 generation: 1,
                 streams,
