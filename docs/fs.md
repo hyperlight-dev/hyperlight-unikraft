@@ -132,6 +132,22 @@ pool. To migrate a synchronous implementation, change its return type and wrap
 nonblocking work in `Box::pin(async move { ... })`; use an appropriate blocking
 adapter for genuinely blocking work.
 
+A host directory's mount (`Mount::rw`, `Mount::ro`) is served inline, and the
+guest makes every call for one without parking: the host tells it which mounts
+answer at once (the `immediate` option of their `vfs.fstab` entries, and of
+`GetMounts` after a restore). A guest thread parked on the host keeps its
+file's lock, so a thread ended there (its process exits) would leave the file
+locked for every process, and the last thread of an exiting process cannot wait
+for such a lock at all. A backend mount keeps parking, and with it, for now,
+that hazard.
+
+I/O on a directory mount is therefore not a scheduling point: the guest's
+scheduler is cooperative, so a thread that only reads or writes files there
+keeps the others from running until it blocks elsewhere or yields. A guest
+program that mounts hostfs itself (`mount(2)`) must pass `immediate` as the
+mount data to get the non-parking calls; without it the mount parks as a
+backend's does, and keeps the hazard above.
+
 Boot, restore control and non-parkable kernel paths still require immediate
 results. Local directory mounts have an inline path for these calls. Custom
 backend futures are polled once; if pending, they are dropped, a host warning is

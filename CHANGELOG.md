@@ -29,10 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Close and readiness probes also use batching, with cancellation-safe release
   and a generation-checked readiness worker. Non-parkable boot/restore paths
   stay immediate.
-- Normal stdin and stdout/stderr use the shared async engine. Stdin waits no
+- Normal stdin uses the shared async engine. Stdin waits no
   longer block the executor or guest output; cancelled undelivered input is
-  retained. Output preserves submission order and waits for each chunk's
-  acknowledgement. Hyperlight-local stream adapters leave the generic console
+  retained. Stdout/stderr writes stay immediate host calls, in the order the
+  guest makes them: a thread parked on the host could be ended by its process's
+  exit with the stream's lock held. A write to one of the standard
+  descriptors still yields to the guest's other threads once done. Hyperlight-local stream adapters leave the generic console
   and TTY libraries unchanged; emergency console output remains immediate.
 - Async host-call submissions are batched at cooperative scheduler idle or
   queue capacity, with bounded owned arguments and existing completion batches.
@@ -53,9 +55,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   redirecting to stdout. Boot, emergency diagnostics and non-parkable contexts
   keep their required immediate paths.
 - **Breaking:** `FsBackend` methods return `FsFuture` boxed `Send` futures,
-  awaited directly by the async driver. Only local-directory mounts offload
-  blocking I/O to Tokio. Filesystem calls use the shared submission/completion
-  infrastructure and per-operation guest buffers. Boot and non-parkable paths
+  awaited directly by the async driver. Filesystem calls for a backend mount
+  use the shared submission/completion infrastructure and per-operation guest
+  buffers. A host directory's mount is served inline and never parked on: the
+  guest is told so (`immediate` in the mount's fstab options), as a thread
+  parked on the host holds its file's lock, which a process that exits meanwhile
+  would leave held or abort on. So I/O on a directory mount is not a scheduling
+  point: a thread that only reads or writes files there runs until it blocks
+  elsewhere or yields. A guest that mounts hostfs itself gets this only with
+  the `immediate` mount option; without it its calls park, hazard included.
+  Boot and non-parkable paths
   remain immediate; custom futures that yield there fail with `EAGAIN`.
   Restore interrupts
   pending waits; already running backend operations may still finish against
