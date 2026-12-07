@@ -233,7 +233,11 @@ impl DirEntry {
 /// Boot and non-parkable kernel paths cannot await: their futures are polled
 /// once and must be immediately ready. A pending future is dropped and the
 /// guest receives `EAGAIN`, with a host warning. No executor is blocked or
-/// created to wait for it. Local directory mounts provide an inline fallback.
+/// created to wait for it. A host directory's mount is served inline, and
+/// the guest makes every call for one that way: a guest thread that waits
+/// for the host holds its file's lock meanwhile, which a mount that answers
+/// at once has no need to risk (the guest is told which do, see
+/// `fstab_entries`).
 ///
 /// The guest has no handles: every read and write names its path and offset, and a
 /// large transfer is many calls of at most 64 KiB. A directory is read by
@@ -454,9 +458,6 @@ impl AsyncDirBackend {
         &self,
         operation: impl FnOnce(&DirBackend) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        if self.immediate {
-            return operation(&self.directory);
-        }
         let directory = self.directory.clone();
         let mut job = BlockingOperation(tokio::task::spawn_blocking(move || operation(&directory)));
         (&mut job.0).await.map_err(io::Error::other)?
@@ -467,6 +468,10 @@ macro_rules! directory_operation {
     ($name:ident($($path:ident),+) $(, $arg:ident: $ty:ty)* => $ret:ty) => {
         fn $name<'a>(&'a self, $($path: &'a str,)+ $($arg: $ty),*) -> FsFuture<'a, $ret> {
             Box::pin(async move {
+                // Inline, the borrowed paths do: only a job needs its own.
+                if self.immediate {
+                    return self.directory.$name($($path,)+ $($arg),*);
+                }
                 $(let $path = $path.to_owned();)+
                 self.run(move |directory| directory.$name($(&$path,)+ $($arg),*)).await
             })

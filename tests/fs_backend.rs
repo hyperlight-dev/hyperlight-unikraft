@@ -521,6 +521,106 @@ async fn snapshot_does_not_replay_a_pending_read_against_the_original_backend() 
     assert_eq!(reads.load(Ordering::SeqCst), 0, "drop ran the queued read");
 }
 
+/// A read that is ready only for a caller that waits: polled once, as a
+/// guest thread that does not park is served, it is `EAGAIN`.
+fn yields_once() -> ReadHook {
+    Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(())
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_directory_mount_is_not_parked_on_and_a_backend_mount_is() {
+    let dir = common::temp_dir("fs-immediate");
+    std::fs::write(dir.path().join("file"), b"directory").unwrap();
+    let memory = Memory::new(1024);
+    memory.write("file", Some(0), b"backend").await.unwrap();
+    *memory.read_hook.lock().unwrap() = Some(yields_once());
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .profile(true)
+        .mount(Mount::rw(dir.path(), "/mnt/dir"))
+        .mount(Mount::backend(memory, "/mnt/mem", false))
+        .boot()
+        .unwrap();
+
+    // The guest has idled by now, so a call that may park does.
+    sandbox.profile().reset();
+    sandbox
+        .run("print('dir', open('/mnt/dir/file', 'rb').read())")
+        .await
+        .unwrap();
+    let report = sandbox.profile().report();
+    assert!(report.contains("host fs_read_bytes "), "{report}");
+    assert!(!report.contains("async fs_"), "{report}");
+
+    sandbox.profile().reset();
+    sandbox
+        .run("print('mem', open('/mnt/mem/file', 'rb').read())")
+        .await
+        .unwrap();
+    let report = sandbox.profile().report();
+    assert!(report.contains("async fs_read_bytes "), "{report}");
+    assert!(!report.contains("host fs_"), "{report}");
+
+    let out = sandbox.drain_output();
+    assert!(out.contains("dir b'directory'"), "{out:?}");
+    assert!(out.contains("mem b'backend'"), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_restore_takes_whether_to_park_from_its_own_mounts() {
+    let dir = common::temp_dir("fs-immediate-restore");
+    std::fs::write(dir.path().join("file"), b"directory").unwrap();
+    let backend = || {
+        let memory = Memory::new(1024);
+        memory
+            .nodes
+            .lock()
+            .unwrap()
+            .insert("file".into(), Some(b"backend".to_vec()));
+        *memory.read_hook.lock().unwrap() = Some(yields_once());
+        memory
+    };
+    let read = "print('read', open('/mnt/x/file', 'rb').read())";
+
+    // A directory in the snapshot, a backend after: its reads must park.
+    let mut original = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .mount(Mount::rw(dir.path(), "/mnt/x"))
+        .boot()
+        .unwrap();
+    original.run(read).await.unwrap();
+    let snapshot = original.snapshot().unwrap();
+    let mut restored = SandboxBuilder::from_snapshot(snapshot)
+        .profile(true)
+        .mount(Mount::backend(backend(), "/mnt/x", false))
+        .boot()
+        .unwrap();
+    restored.profile().reset();
+    restored.run(read).await.unwrap();
+    let report = restored.profile().report();
+    assert!(report.contains("async fs_read_bytes "), "{report}");
+    assert!(restored.drain_output().contains("read b'backend'"));
+
+    // And the other way round: a directory's must not.
+    let snapshot = restored.snapshot().unwrap();
+    let mut restored = SandboxBuilder::from_snapshot(snapshot)
+        .profile(true)
+        .mount(Mount::rw(dir.path(), "/mnt/x"))
+        .boot()
+        .unwrap();
+    restored.profile().reset();
+    restored.run(read).await.unwrap();
+    let report = restored.profile().report();
+    assert!(report.contains("host fs_read_bytes "), "{report}");
+    assert!(!report.contains("async fs_"), "{report}");
+    assert!(restored.drain_output().contains("read b'directory'"));
+}
+
 impl Memory {
     fn used_now(&self) -> u64 {
         Self::used(&self.nodes.lock().unwrap())
