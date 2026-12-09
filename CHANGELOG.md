@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+## [v0.22.0]
+
 ### Added
 
 - `hluk snapshot save --env KEY=VALUE` (repeatable) boots the guest with the variable (#364), for what reads it once and leaves what it made of it in the snapshot: a runtime's startup options (`PYTHONOPTIMIZE`, `JAVA_TOOL_OPTIONS`), a program without a runtime driver, the `--warm-exec` code. It booted every guest with no environment, where `hluk run --warm` boots a guest without a driver, or with a `warm_exec`, with the run's, so a program configured by its environment could not be saved by hand. A runtime driver takes the environment again for each call, from `hluk snapshot run --env` once restored.
@@ -22,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Snapshots saved by v0.21.0 and earlier releases are refused (the kernel and the host side of the guest contract changed); save them again.
 - Socket creation, accept, receive, bind/listen, shutdown/disconnect, and
   socket queries/options use the async batch/completion path. Receive replies
   have waiter-owned storage; unclaimed new descriptors are closed on
