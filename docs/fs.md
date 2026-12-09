@@ -125,12 +125,17 @@ Every argument is the guest's, and untrusted.  A guest program's paths come thro
 Methods return `FsFuture<'a, T>` (a boxed `Send` future returning `io::Result<T>`),
 so `Arc<dyn FsBackend>` remains supported without an async-trait dependency.
 Futures may borrow the backend, paths and transfer buffers for the operation's
-lifetime. Custom futures are awaited directly by the sandbox's async driver,
-outside VM entry; they must not perform blocking I/O or hold synchronous mutex
+lifetime. A custom future is polled once as the guest makes the call, and its result returned in that same call when it is ready: a backend that never waits never makes the guest halt. One that is not ready is awaited by the sandbox's async driver, outside VM entry, while the calling guest thread waits and the others run. Futures must not perform blocking I/O or hold synchronous mutex
 guards across an await. Only the local-directory adapter uses Tokio's blocking
 pool. To migrate a synchronous implementation, change its return type and wrap
 nonblocking work in `Box::pin(async move { ... })`; use an appropriate blocking
 adapter for genuinely blocking work.
+
+A host directory's mount (`Mount::rw`, `Mount::ro`) is served inline, and the guest makes every call for one without parking: the host tells it which mounts answer at once (the `immediate` option of their `vfs.fstab` entries, and of `GetMounts` after a restore). A guest program that mounts hostfs itself (`mount(2)`) passes `immediate` as the mount data to get the same; without it the mount is treated as a backend's, which costs a first poll per call and nothing else.
+
+A call answered at once is still a scheduling point. The guest's scheduler is cooperative, so the calling thread yields to the others once, as its system call returns and with no lock held. A thread that only reads or writes files therefore cannot keep the rest of the guest from running.
+
+A guest thread parked on a backend that is really waiting keeps its file's lock. When its process exits or execs, the exiting thread first interrupts its siblings' waits (`EINTR`) and waits for them to leave the kernel, so no thread is ended with a lock held. One case remains: a thread of *another* process parked on the same file while a process's last thread closes it. That is only reachable with a backend that waits on a file shared between processes.
 
 Boot, restore control and non-parkable kernel paths still require immediate
 results. Local directory mounts have an inline path for these calls. Custom

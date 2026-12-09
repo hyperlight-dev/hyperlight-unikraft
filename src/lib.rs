@@ -1843,7 +1843,7 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
+        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -2260,7 +2260,8 @@ pub const FSTAB_ENTRIES_MAX: usize = 3584;
 /// The guest's mount table for `mounts`, as `vfs.fstab` entries: one
 /// hostfs entry per mount, whose source-device field is the mount's index
 /// (hostfs routes host calls by it) and whose options make the mount
-/// point.  A fresh guest reads them off its cmdline ([`fstab_arg`]); a
+/// point and say whether the mount answers at once (a host directory's
+/// does, a backend's may not).  A fresh guest reads them off its cmdline ([`fstab_arg`]); a
 /// restored guest fetches them through `GetMounts` on its `resume` entry.
 /// The list is unquoted: entries are separated by spaces and fields by
 /// colons, so a guest path holding either is refused here, where the
@@ -2281,13 +2282,18 @@ fn fstab_entries(mounts: &[Mount]) -> Result<String> {
         // 0x1.  ukopts: mkmp creates the mount point if missing.  No
         // quotes: uk_libparam does not strip them.
         let flags = if m.readonly { "0x1" } else { "0x0" };
+        // opts: a host directory answers every call at once, so the guest
+        // makes its calls for the mount without parking the calling thread
+        // (hostfs_call_int() in the kernel says what parking would risk).
+        // A backend may take its time: its mount's calls park.
+        let opts = if m.backend.is_none() { "immediate" } else { "" };
         // Without trailing slashes, as the kernel keeps a mount point:
         // one with them would not match its own mount on a restore.
         let path = match m.guest_path.trim_end_matches('/') {
             "" => "/",
             path => path,
         };
-        write!(entries, "{i}:{path}:hostfs:{flags}::mkmp").unwrap();
+        write!(entries, "{i}:{path}:hostfs:{flags}:{opts}:mkmp").unwrap();
     }
     if mounts.len() > MOUNTS_MAX || entries.len() > FSTAB_ENTRIES_MAX {
         return Err(Error::MountTable {
@@ -3412,7 +3418,9 @@ impl AppSandbox {
     /// how to keep the boundaries for yourself: to talk to a server the
     /// script started, or to checkpoint in the middle of the call.
     /// Queued host calls are not polled here, even outside a Tokio runtime;
-    /// await [`step`](Self::step) to drive them.
+    /// await [`step`](Self::step) to drive them. (Inside a runtime, a
+    /// filesystem backend is asked once as the guest makes its call, and a
+    /// result that is ready is the guest's at once.)
     /// Socket creation and listener setup can themselves queue host calls.
     /// Wait for an explicit guest readiness signal before connecting a peer;
     /// returning from `submit` does not mean the server is listening yet.
@@ -4461,7 +4469,7 @@ mod tests {
         let entries = fstab_entries(&mounts).unwrap();
         assert_eq!(
             entries,
-            "0:/mnt/a:hostfs:0x0::mkmp 1:/mnt/b:hostfs:0x1::mkmp"
+            "0:/mnt/a:hostfs:0x0:immediate:mkmp 1:/mnt/b:hostfs:0x1:immediate:mkmp"
         );
         assert_eq!(
             fstab_arg(&mounts).unwrap(),
@@ -4493,13 +4501,52 @@ mod tests {
     #[test]
     fn fstab_single_rw_mount() {
         let arg = fstab_arg(&[Mount::rw("/tmp/share", "/mnt/host")]).unwrap();
-        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0::mkmp]");
+        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp]");
     }
 
     #[test]
     fn fstab_mount_points_have_no_trailing_slash() {
         let arg = fstab_arg(&[Mount::rw("/tmp/share", "/mnt/host//")]).unwrap();
-        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0::mkmp]");
+        assert_eq!(arg, " vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp]");
+    }
+
+    #[test]
+    fn fstab_only_a_host_directory_is_immediate() {
+        struct Never;
+        impl FsBackend for Never {
+            fn stat<'a>(&'a self, _: &'a str) -> FsFuture<'a, FileStat> {
+                unimplemented!()
+            }
+            fn read<'a>(&'a self, _: &'a str, _: u64, _: &'a mut [u8]) -> FsFuture<'a, usize> {
+                unimplemented!()
+            }
+            fn write<'a>(&'a self, _: &'a str, _: Option<u64>, _: &'a [u8]) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn create_dir<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn remove<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn truncate<'a>(&'a self, _: &'a str, _: u64) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+            fn list<'a>(&'a self, _: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+                unimplemented!()
+            }
+            fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+                unimplemented!()
+            }
+        }
+        let mounts = [
+            Mount::ro("/a", "/mnt/a"),
+            Mount::backend(Arc::new(Never), "/mnt/b", false),
+        ];
+        assert_eq!(
+            fstab_entries(&mounts).unwrap(),
+            "0:/mnt/a:hostfs:0x1:immediate:mkmp 1:/mnt/b:hostfs:0x0::mkmp"
+        );
     }
 
     #[test]
@@ -4522,7 +4569,7 @@ mod tests {
         let arg = fstab_arg(&[Mount::rw("/a", "/mnt/a"), Mount::ro("/b", "/mnt/b")]).unwrap();
         assert_eq!(
             arg,
-            " vfs.fstab=[0:/mnt/a:hostfs:0x0::mkmp 1:/mnt/b:hostfs:0x1::mkmp]"
+            " vfs.fstab=[0:/mnt/a:hostfs:0x0:immediate:mkmp 1:/mnt/b:hostfs:0x1:immediate:mkmp]"
         );
     }
 

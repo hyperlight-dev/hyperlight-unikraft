@@ -18,6 +18,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hyperlight_unikraft::{
@@ -728,29 +729,83 @@ fn http_get(port: u16, path: &str) -> String {
 /// Step `sandbox` on this thread while `f` talks to it from another; `f`'s
 /// result is returned once it finishes.  The guest is left parked at a
 /// step boundary.
+///
+/// `f` can finish just after the step it was waiting on returned; the
+/// next step then ends only when the guest next wakes.  A Python
+/// `serve_forever` wakes every half second, so that costs nothing.  For a
+/// guest with no such timer, use [`while_serving_waking`]; for one that
+/// parks on a kept-alive socket, [`serve_until`].
 async fn while_serving<T: Send + 'static>(
     sandbox: &mut AppSandbox,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    let (tx, mut rx) = futures::channel::oneshot::channel();
-    let output = String::new();
+    serve(sandbox, None, f).await
+}
+
+/// [`while_serving`] for a server whose guest may have nothing to wake
+/// for once `f` is done (the Go counter: a 60 s runtime timer).  When `f`
+/// finishes while a step is in flight, an empty connection to `port`
+/// wakes the guest, so that step ends.  It carries no request: neither
+/// Go's `net/http` nor Python's `http.server` handles one, and the server
+/// drops it at its next turn.
+async fn while_serving_waking<T: Send + 'static>(
+    sandbox: &mut AppSandbox,
+    port: u16,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    serve(sandbox, Some(port), f).await
+}
+
+async fn serve<T: Send + 'static>(
+    sandbox: &mut AppSandbox,
+    wake: Option<u16>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    // (f is done, a step is in flight), decided together: whether the
+    // client wakes the guest is settled against whether a step started.
+    let state = Arc::new(Mutex::new((false, false)));
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let shared = Arc::clone(&state);
+    // Marks the client done when it ends, also by a panic: the loop then
+    // stops stepping and reports the failed client at once.
+    struct Done(Arc<Mutex<(bool, bool)>>, Option<u16>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = true;
+            if st.1 {
+                drop(st);
+                if let Some(port) = self.1 {
+                    drop(TcpStream::connect(("127.0.0.1", port)));
+                }
+            }
+        }
+    }
     std::thread::spawn(move || {
-        let _ = tx.send(f());
+        let done = Done(shared, wake);
+        let v = f();
+        // Sent before `done` marks the client done, so the loop finds the
+        // result once it sees the mark.
+        let _ = tx.send(v);
+        drop(done);
     });
     let start = Instant::now();
     loop {
-        if let Some(v) = rx.try_recv().expect("client thread failed") {
-            return v;
+        let done = {
+            let mut st = state.lock().unwrap();
+            st.1 = !st.0;
+            st.0
+        };
+        if done {
+            return rx.await.expect("client thread failed");
         }
-        assert!(
-            start.elapsed() < MAX_WALL,
-            "client did not finish; output: {output:?}"
-        );
-        match tokio::time::timeout(MAX_WALL, sandbox.step())
+        assert!(start.elapsed() < MAX_WALL, "client did not finish");
+        let step = tokio::time::timeout(MAX_WALL, sandbox.step())
             .await
             .expect("server did not reach a boundary")
-            .expect("step")
-        {
+            .expect("step");
+        state.lock().unwrap().1 = false;
+        match step {
             Yield::Exited { status } => {
                 panic!(
                     "server exited with {status}; output: {:?}",
@@ -767,6 +822,35 @@ async fn while_serving<T: Send + 'static>(
             Yield::Blocked { .. } => {}
         }
     }
+}
+
+/// Step `sandbox` on this thread while `f` talks to it from another, until
+/// the guest's output satisfies `reached`; returns `f`'s result and the
+/// output up to that boundary.
+///
+/// Where to stop is read off what the guest said, never off `f` being
+/// done: a guest that parks for good after its last word (in `recv` on a
+/// kept-alive connection, with no timer) would leave one step too many
+/// waiting for a wake-up that never comes.  `f` must need nothing more
+/// from the guest once `reached` holds.
+async fn serve_until<T: Send + 'static>(
+    sandbox: &mut AppSandbox,
+    f: impl FnOnce() -> T + Send + 'static,
+    reached: impl FnMut(&str) -> bool,
+) -> (T, String) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    let (output, _, done) = tokio::time::timeout(MAX_WALL, drive(sandbox, reached))
+        .await
+        .expect("server did not get that far");
+    assert!(!done, "server returned; output: {output:?}");
+    let v = tokio::time::timeout(MAX_WALL, rx)
+        .await
+        .expect("client did not finish")
+        .expect("client thread failed");
+    (v, output)
 }
 
 /// A Python HTTP server counting requests in memory, dispatched with
@@ -889,8 +973,13 @@ with socketserver.TCPServer(("0.0.0.0", {PORT}), H) as s:
     assert!(!done && output.contains("serving"), "{output}");
 
     // One keep-alive request; the connection stays open and the server's
-    // only thread parks in recv() waiting for the next request on it.
-    let keepalive = while_serving(&mut sandbox, || {
+    // only thread parks in recv() waiting for the next request on it.  It
+    // is there at the boundary that ends the step in which it printed
+    // "response sent": nothing between that print and the recv blocks.
+    // Stopping as soon as the client has its answer would not do: the host
+    // has sent the body by then, but the guest may not have run since and
+    // would be checkpointed inside sendall() instead.
+    let client = || {
         let mut s = TcpStream::connect(("127.0.0.1", PORT)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         write!(s, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
@@ -904,8 +993,9 @@ with socketserver.TCPServer(("0.0.0.0", {PORT}), H) as s:
             text.push_str(&String::from_utf8_lossy(&buf[..n]));
         }
         s
-    })
-    .await;
+    };
+    let (keepalive, _) =
+        serve_until(&mut sandbox, client, |out| out.contains("response sent")).await;
 
     let snapshot = sandbox.snapshot().expect("snapshot");
     drop(sandbox);
@@ -919,11 +1009,16 @@ with socketserver.TCPServer(("0.0.0.0", {PORT}), H) as s:
         .boot()
         .expect("restore");
     let body = while_serving(&mut restored, || http_get(PORT, "/")).await;
+    let output = restored.drain_output();
     assert_eq!(
-        body,
-        "count=2",
-        "restored server did not recover; output: {:?}",
-        restored.drain_output()
+        body, "count=2",
+        "restored server did not recover; output: {output:?}"
+    );
+    // A server checkpointed while still sending its first response gets
+    // back to accept() through a failed send instead, and says so.
+    assert!(
+        !output.contains("BrokenPipeError"),
+        "server was not parked in recv at the checkpoint; output: {output:?}"
     );
 }
 
@@ -1181,11 +1276,11 @@ async fn go_counter_entry_survives_checkpoint_restore() {
     );
 
     // Boot returned at the server's first idle; it should already be up.
-    let ready = while_serving(&mut sandbox, || http_get(PORT, "/readyz")).await;
+    let ready = while_serving_waking(&mut sandbox, PORT, || http_get(PORT, "/readyz")).await;
     assert_eq!(ready.trim(), "ok", "output: {:?}", sandbox.drain_output());
-    let body = while_serving(&mut sandbox, || http_get(PORT, "/")).await;
+    let body = while_serving_waking(&mut sandbox, PORT, || http_get(PORT, "/")).await;
     assert!(body.contains("count: 1"), "{body:?}");
-    let body = while_serving(&mut sandbox, || http_get(PORT, "/")).await;
+    let body = while_serving_waking(&mut sandbox, PORT, || http_get(PORT, "/")).await;
     assert!(body.contains("count: 2"), "{body:?}");
 
     let dir = common::temp_dir("step-counter");
@@ -1197,7 +1292,7 @@ async fn go_counter_entry_survives_checkpoint_restore() {
         .listen_ports(ListenPorts::from_ports([PORT]))
         .boot()
         .expect("restore");
-    let body = while_serving(&mut restored, || http_get(PORT, "/")).await;
+    let body = while_serving_waking(&mut restored, PORT, || http_get(PORT, "/")).await;
     assert!(
         body.contains("count: 3"),
         "restored guest lost its state: {body:?}; output: {:?}",

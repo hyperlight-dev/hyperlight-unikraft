@@ -29,10 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Close and readiness probes also use batching, with cancellation-safe release
   and a generation-checked readiness worker. Non-parkable boot/restore paths
   stay immediate.
-- Normal stdin and stdout/stderr use the shared async engine. Stdin waits no
+- Normal stdin uses the shared async engine. Stdin waits no
   longer block the executor or guest output; cancelled undelivered input is
-  retained. Output preserves submission order and waits for each chunk's
-  acknowledgement. Hyperlight-local stream adapters leave the generic console
+  retained. Stdout/stderr writes stay immediate host calls, in the order the
+  guest makes them: a thread parked on the host could be ended by its process's
+  exit with the stream's lock held. A write to one of the standard
+  descriptors still yields to the guest's other threads once done. Hyperlight-local stream adapters leave the generic console
   and TTY libraries unchanged; emergency console output remains immediate.
 - Async host-call submissions are batched at cooperative scheduler idle or
   queue capacity, with bounded owned arguments and existing completion batches.
@@ -53,9 +55,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   redirecting to stdout. Boot, emergency diagnostics and non-parkable contexts
   keep their required immediate paths.
 - **Breaking:** `FsBackend` methods return `FsFuture` boxed `Send` futures,
-  awaited directly by the async driver. Only local-directory mounts offload
-  blocking I/O to Tokio. Filesystem calls use the shared submission/completion
-  infrastructure and per-operation guest buffers. Boot and non-parkable paths
+  awaited directly by the async driver. Filesystem calls for a backend mount
+  use the shared submission/completion infrastructure and per-operation guest
+  buffers. A host directory's mount is served inline and never parked on: the
+  guest is told so (`immediate` in the mount's fstab options). A backend
+  mount's call is made at once too: the backend's future is polled once and
+  answered in the same VM exit when ready, so the guest thread parks only for
+  a backend that really waits. A file call answered at once makes its thread
+  yield once as the system call returns, so file I/O stays a scheduling point.
+  A process that exits or execs first interrupts its other threads' host waits
+  (`EINTR`) and waits for them to leave the kernel, so none is ended holding a
+  file's lock.
+  Boot and non-parkable paths
   remain immediate; custom futures that yield there fail with `EAGAIN`.
   Restore interrupts
   pending waits; already running backend operations may still finish against
@@ -87,6 +98,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A signal with a handler did not interrupt a blocked system call: the handler ran only once the call ended by itself, which could be never. A program whose reader thread signals a writer blocked in a full send and waits for the handler before it reads hung (CPython's `test_wsgiref.test_interrupted_write`). A handled signal now takes a thread out of a blocking read, write, send, recv, accept, wait, poll, select, epoll_wait or sleep, and the call is restarted (`SA_RESTART`) or fails with `EINTR`, as on Linux; calls Linux never interrupts (`getsockname`, `close`, `connect`, futex waits) are left alone. Handlers run on a Linux-layout frame on the program's stack and return through `rt_sigreturn()`, so a handler that edits its `ucontext` resumes where it says, and one that leaves with `siglongjmp()` no longer crashes the guest after about ten jumps. .NET catches repeated `NullReferenceException`s (it failed on the second on x86_64, and hung on the first on arm64, where a handler found the registers 128 bytes from where it reads them), each thread has its own alternate signal stack, and a bad frame ends only its process. A signal round trip costs one more system call.
 - Under `SandboxBuilder::redirect_listeners`, a socket bound to port 0, or listening without a bind, was told the port the host picked even when another of the guest's sockets went by that port already (#294): a listener on a port of the guest's choosing listens on another host port, so the host could hand the port the guest chose to a later port-0 bind. Both sockets then reported the same port through `getsockname()`, and `listen_addr` reached only the first. Such a socket is now told the next port up that no other goes by, and `listen_addr` knows it by that one.
 - An upgrade still left the warm snapshot of each `--runtime` guest in the cache for good (#362): `hluk run` removed the snapshots another `hluk` build saved only of the same rootfs file, and `--runtime` pulls an image at the tag of the `hluk` release (`…/agent:initrd-v<release>`), so after an upgrade the guest's rootfs is another file, and the old release's snapshot, a gigabyte for `agent`, was never removed. A warm run of a published image now also removes the snapshots another build saved of the image, at any tag, once no run has restored from them for 7 days (`HLUK_SNAPSHOT_KEEP_DAYS` sets the days), and says on stderr what it removed; another `hluk` in use on the same machine keeps its own, and this build's own snapshots of other tags (a project pinned to one) stay. A snapshot that cannot be removed no longer fails the run.
 - Nonblocking guest datagram sends no longer return `EAGAIN` solely because the

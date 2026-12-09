@@ -26,17 +26,10 @@ const MAX_BATCH_BYTES: usize = CALL_PAYLOAD_MAX - H2G_BUFFER_SIZE;
 const _: () = assert!(8 + 12 + HOST_CALL_MAX <= MAX_BATCH_BYTES);
 enum CompletionEvent {
     Call(u64, Vec<u8>),
-    Timer(Instant),
     Failed(std::io::Error),
 }
 type Operation = BoxFuture<'static, Result<CompletionEvent, futures::future::Aborted>>;
 pub(crate) const GUEST_ID_BIT: u64 = 1 << 63;
-
-struct Timer {
-    deadline: Instant,
-    runtime: Option<tokio::runtime::Id>,
-    abort: AbortHandle,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
@@ -229,7 +222,9 @@ pub(crate) struct PendingCalls {
     running: FuturesUnordered<Operation>,
     batch: Vec<u8>,
     batch_ids: Vec<u64>,
-    timer: Option<Timer>,
+    /// The scheduler deadline to wake for, and the timer that waits for it.
+    deadline: Option<Instant>,
+    timer: crate::timer::DeadlineTimer,
 }
 
 impl PendingCalls {
@@ -244,39 +239,11 @@ impl PendingCalls {
         self.inbox.lock().unwrap().is_pending()
     }
 
-    /// Only the earliest scheduler deadline matters. Keep an unchanged timer
-    /// registered across entries on the same runtime; no runtime is needed until polled.
+    /// Only the earliest scheduler deadline matters. Recording it costs
+    /// nothing: the timer is armed only when a wait finds no completed call,
+    /// so an entry whose replies are already there never touches it.
     pub fn set_timer(&mut self, deadline: Option<Instant>) {
-        if self.timer.is_none() && deadline.is_none() {
-            return;
-        }
-        let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-        if self
-            .timer
-            .as_ref()
-            .is_some_and(|timer| Some(timer.deadline) == deadline && timer.runtime == runtime)
-        {
-            return;
-        }
-        if let Some(timer) = self.timer.take() {
-            timer.abort.abort();
-        }
-        if let Some(at) = deadline {
-            let (abort, registration) = AbortHandle::new_pair();
-            let timer: Operation = Box::pin(Abortable::new(
-                async move {
-                    crate::timer::sleep_until(at).await;
-                    CompletionEvent::Timer(at)
-                },
-                registration,
-            ));
-            self.running.push(timer);
-            self.timer = Some(Timer {
-                deadline: at,
-                runtime,
-                abort,
-            });
-        }
+        self.deadline = deadline;
     }
 
     pub fn poll_batch(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Wake>> {
@@ -290,7 +257,6 @@ impl PendingCalls {
         self.batch
             .extend_from_slice(&(VERSION as u32).to_le_bytes());
         self.batch.extend_from_slice(&0u32.to_le_bytes());
-        let mut wake = None;
         // Only consume another completion when even a maximum-size reply fits.
         while self.batch_ids.len() < MAX_BATCH_COUNT
             && self.batch.len() + 12 + HOST_CALL_MAX <= MAX_BATCH_BYTES
@@ -301,17 +267,6 @@ impl PendingCalls {
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Some(Ok(CompletionEvent::Call(id, reply)))) => (id, reply),
-                Poll::Ready(Some(Ok(CompletionEvent::Timer(at)))) => {
-                    if self
-                        .timer
-                        .as_ref()
-                        .is_some_and(|timer| timer.deadline == at)
-                    {
-                        self.timer = None;
-                        wake = Some(Wake::Timer);
-                    }
-                    continue;
-                }
                 Poll::Ready(None) | Poll::Pending => break,
             };
             if !self.inbox.lock().unwrap().outstanding.contains_key(&id) {
@@ -324,14 +279,22 @@ impl PendingCalls {
             self.batch_ids.push(id);
         }
         if self.batch_ids.is_empty() {
-            match wake {
-                Some(wake) => Poll::Ready(Ok(wake)),
-                None => Poll::Pending,
-            }
+            let Some(deadline) = self.deadline else {
+                return Poll::Pending;
+            };
+            std::task::ready!(self.timer.poll_until(deadline, cx));
+            self.deadline = None;
+            Poll::Ready(Ok(Wake::Timer))
         } else {
             self.batch[4..8].copy_from_slice(&(self.batch_ids.len() as u32).to_le_bytes());
             // A completion entry runs the scheduler too, servicing an expired
             // timer or ready sockets without a second entry or wire record.
+            if self
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                self.deadline = None;
+            }
             Poll::Ready(Ok(Wake::Calls))
         }
     }
@@ -360,7 +323,8 @@ impl PendingCalls {
     }
 
     pub fn clear(&mut self) {
-        self.timer = None;
+        self.deadline = None;
+        self.timer.clear();
         self.running.clear();
         self.batch.clear();
         self.batch_ids.clear();
@@ -440,7 +404,7 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(60);
         engine.set_timer(Some(later));
         engine.set_timer(Some(later));
-        assert_eq!(engine.running.len(), 1);
+        assert_eq!(engine.deadline, Some(later));
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
         let sooner = Instant::now() + Duration::from_millis(10);
         engine.set_timer(Some(sooner));
@@ -451,7 +415,7 @@ mod tests {
                 .unwrap(),
             Wake::Timer
         );
-        assert!(engine.timer.is_none());
+        assert!(engine.deadline.is_none());
         assert!(
             !engine.is_pending(),
             "timers are not outstanding host calls"
@@ -471,7 +435,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
         engine.clear();
-        assert!(engine.timer.is_none());
+        assert!(engine.deadline.is_none());
         assert!(engine.running.is_empty());
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
     }
@@ -512,7 +476,7 @@ mod tests {
             engine.delivered();
         }
         assert_eq!(count, 130);
-        assert!(engine.timer.is_none());
+        assert!(engine.deadline.is_none());
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
     }
 
@@ -528,11 +492,7 @@ mod tests {
         );
         engine.delivered();
         engine.set_timer(Some(deadline));
-        assert_eq!(engine.running.len(), 1);
-        assert_eq!(
-            engine.timer.as_ref().map(|timer| timer.deadline),
-            Some(deadline)
-        );
+        assert_eq!(engine.deadline, Some(deadline));
         assert!(!engine.is_pending());
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
     }

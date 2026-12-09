@@ -174,8 +174,10 @@ This extension does not make the low-level `hl_hcall_*` transport parkable:
   completing a host filesystem operation does not acquire them. File-backed
   mappings are populated up front rather than read from an interrupt handler.
   Interrupt-disabled, boot, restore and pump-control paths stay immediate.
-* Normal console reads and writes own their batched arguments and replies.
-  Input has a separate guest I/O lock so a parked read does not block output.
+* Normal console reads own their batched arguments and replies; a parked read
+  does not block output. Normal console writes are immediate host calls, as
+  the kernel's own are (see Console I/O below). The standard streams take no
+  guest I/O lock.
   Early boot, crash reporting, unlogged kernel diagnostics and reentrant/
   transport-failure paths remain immediate, including DebugPrint.
 * Terminal detection uses the same parkable platform-query path, including
@@ -193,7 +195,7 @@ This extension does not make the low-level `hl_hcall_*` transport parkable:
 
 ### Filesystem operations
 
-During normal execution, all `fs_*` operations use the same bounded submission queue, pending IDs and
+During normal execution, `fs_*` operations for a backend mount use the same bounded submission queue, pending IDs and
 completion batches as asynchronous application calls. The batch record expects
 `VecBytes`: its completion is a success tag followed by the existing filesystem
 body (a little-endian i32 for integer replies). The guest strips the tag before
@@ -203,18 +205,16 @@ original typed, immediate calls; mount discovery/configuration remains immediate
 Both paths share typed handlers, mount capabilities, read-only checks, backend
 panic handling and errno conversion. Argument validation completes for the whole
 batch before operations are queued. `FsBackend` methods return object-safe
-`FsFuture<'a, T>` boxed `Send` futures. The driver awaits custom backend futures
-directly outside VM entry; only the local-directory adapter offloads blocking
+`FsFuture<'a, T>` boxed `Send` futures. A backend mount's call is made at once (`fs_*_try`): the host polls the backend's future once and answers in the same VM exit when it is ready, so the guest thread parks only for a backend that actually waits; the driver then awaits the future outside VM entry. Only the local-directory adapter offloads blocking
 OS work to Tokio's blocking pool.
 Independent files can progress concurrently; guest vnode locks retain same-vnode
 serialization. No global filesystem ordering or transactional snapshot is added.
 Large operations still transfer in chunks, with caller-owned buffers surviving
 scheduler switches.
 
-Boot and non-parkable calls still use the immediate dispatcher. Local directory
-mounts execute inline; custom backend futures are polled once and must be ready.
-A pending future is dropped, logged and reported as `EAGAIN`, never waited for
-with a hidden `block_on`. `boot()` remains synchronous.
+Boot and non-parkable calls still use the immediate dispatcher, and so does every call for a host directory's mount: the guest is told which mounts answer at once (`immediate` in the mount's fstab options) and never parks on those. A file call answered at once, on either kind of mount, makes its thread yield once as the system call returns, with no lock held. Local directory mounts execute inline. On the plain typed calls a custom backend future is polled once and must be ready: a pending one is dropped, logged and reported as `EAGAIN`, never waited for with a hidden `block_on`. `boot()` remains synchronous.
+
+A parked thread holds whatever lock generic code took around the call (a vnode lock, a socket's file lock). A process that exits or execs therefore first completes its other threads' interruptible waits with `EINTR`, refuses them new waits, and blocks until none is left; each of those threads stops as its system call returns.
 
 Dropping a wait drops the backend future. Custom implementations must make
 cancellation release their resources; effects already performed cannot be undone.
@@ -350,14 +350,17 @@ Only Rust API names change in this migration; the guest entry named
 
 ## Shared pending-operation engine
 
-The scheduler's earliest deadline, reported by the existing `Yield` host call,
-is driven as a timer in the same `FuturesUnordered` as host calls. An unchanged
-deadline retains its timer; a changed or removed deadline replaces or cancels
-it when async driving next waits. Deadlines are absolute, so time spent outside
-the driver counts toward expiry. Timer expiry is an internal wake, with no
-request ID or completion record sent to the guest. If host-call results are
-ready too, their completion entry also services the timer: no extra VM entry
-or timer-registration host call is needed.
+The scheduler's earliest deadline, reported with each yield, is waited for by
+the same driving future as host calls. The wait first collects completed host
+calls; only when there are none does it arm the timer, so an entry whose
+replies are already there costs no timer system call. One timer is kept and
+re-armed when the deadline it is asked to wait for differs: the deadline is
+reported as time remaining, so its host instant moves by microseconds on every
+halt, and a timer per halt would cost several system calls per entry.
+Deadlines are absolute, so time spent outside the driver counts toward expiry.
+Timer expiry is an internal wake, with no request ID or completion record sent
+to the guest. If host-call results are ready too, their completion entry also
+services the timer: no extra VM entry or timer-registration host call is needed.
 
 On Linux, scheduler waits use a monotonic `timerfd` through Tokio readiness,
 falling back to Tokio timers if the native timer is unavailable. Other platforms
@@ -455,21 +458,26 @@ host peer or measuring idle behavior.
 
 The Hyperlight platform installs standard-stream file adapters after TTY setup,
 using the existing file/descriptor APIs. They retain the serial files' metadata
-and termios handlers, but own read/write operations and independent I/O locks.
+and termios handlers, but own read/write operations. The standard descriptors
+take no guest I/O lock.
 The generic console and TTY libraries are unchanged. Kernel console read/write
 and logging callbacks (including legacy console device I/O) remain immediate;
-normal POSIX stream operations and runtime terminal queries opt into batching.
+normal POSIX stream reads and runtime terminal queries opt into batching.
 
-Normal `HostWrite` and
-`HostWriteErr` calls submit owned chunks small enough for the batch envelope.
-Their replies contain tag 0 and a little-endian i32 byte count. Output futures
-are sequenced in submission order across both streams; bounded capture runs on
-the driver, while echoing to the host's stdio uses Tokio's blocking pool.
-Each guest chunk waits for acknowledgement, providing backpressure. Interrupts
-do not retry an in-flight write; transport errors are propagated rather than
-replaying uncertain output through DebugPrint. Restore discards queued output;
-already running OS writes cannot be undone. As with other interrupted operations,
-guest libraries may independently retry an `EINTR` delivered on restore.
+Normal stream writes do not: `HostWrite` and `HostWriteErr` are immediate host
+calls, a chunk per call, each returning its byte count before the guest goes on,
+so output keeps the order the guest wrote it in across both streams and the
+guest as a whole waits for the host's write (a slow reader of the host's stdout
+slows the guest, not one thread). A write must not park: a guest thread
+waiting for the host can be ended where it stands when its process exits, and
+whatever lock it held around the write (the I/O lock of a stream opened by
+name) would stay held, so no process could write to that stream again. The
+write is a scheduling point all the same: once done, it yields to the guest's
+other threads, unless such a lock is held (by-name streams exist only in a
+kernel built with `CONFIG_LIBPOSIX_TTY_DEVFS`, which the shipped one is not). Transport errors are propagated
+rather than replaying uncertain output through DebugPrint. The host still
+serves the batched `HostWrite`/`HostWriteErr` records; this kernel does not
+send them.
 
 Batched `ReadStdin(i32 length)` accepts 1..4096 bytes; its completion contains
 tag 0, an i32 count and that many bytes. Zero alone means EOF. The ordinary
@@ -484,7 +492,8 @@ owned and cancelling the sandbox does not wait for it. Input errors fail the
 driver explicitly, rather than becoming EOF. This does not add a new public
 stdin backend or change the console's existing EOF/poll semantics.
 
-Output after `submit()` or a timer step may still be pending. A
+Output is written by the time the guest's write returns, but work after
+`submit()` or a timer step may still be pending. A
 `Yield::Blocked { until: None }` means no guest timer, not that all I/O has
 completed; drive to an application marker or `CallDone`, not a fixed step count.
 Boot and emergency diagnostics keep immediate console paths. `HostWriteErr` is
