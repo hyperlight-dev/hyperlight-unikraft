@@ -1431,7 +1431,7 @@ async fn python_echo_output() {
 }
 
 #[tokio::test]
-async fn python_async_console_preserves_concurrent_bytes_and_stream_order() {
+async fn python_console_preserves_concurrent_bytes_and_stream_order() {
     let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
         .scratch_mb(256)
         .echo_output(false)
@@ -1466,9 +1466,11 @@ async fn python_async_console_preserves_concurrent_bytes_and_stream_order() {
         assert_eq!(stderr.bytes().filter(|b| *b == c).count(), 300000);
     }
     let report = sandbox.profile().report();
+    // Writes are immediate host calls, made in the order the guest makes
+    // them: a writer parked on the host would hold the stream's lock.
     for name in ["HostWrite", "HostWriteErr"] {
-        assert!(report.contains(&format!("batch {name} ")), "{report}");
-        assert!(!report.contains(&format!("host {name} ")), "{report}");
+        assert!(report.contains(&format!("host {name} ")), "{report}");
+        assert!(!report.contains(&format!("batch {name} ")), "{report}");
     }
 }
 
