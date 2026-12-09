@@ -45,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   no per-function batching capability list is needed. Terminal detection and
   runtime host entropy also batch, and cancellation IDs travel with submissions
   or yields rather than making individual host calls. Submission envelope
-  version 2 and snapshot contract 14 require matching host/kernel builds and
+  version 2 and snapshot contract 15 require matching host/kernel builds and
   fresh snapshots. Kernel control/logging and
   entropy seeding remain immediate. Network connect/send submissions may now schedule other
   guest threads. Idle batches and yield reports now return as guest-call results,
@@ -74,8 +74,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Restore interrupts
   pending waits; already running backend operations may still finish against
   their original mounts after cancellation.
-- Hyperlight host and common dependencies now track upstream `main` through Git.
-  The kernel and runtime drivers use Postcard calls, replies and logs with the
+- `hyperlight-host` and `hyperlight-common` move to 0.20, the crates.io release, so `hyperlight-unikraft` can be published there. The re-exported `hyperlight_host` is 0.20: among its changes, `UninitializedSandbox`, `SandboxConfiguration` and `Sandbox::from_snapshot` are deprecated for its `SandboxBuilder` (which hluk now builds its VMs with), and the way scratch memory is reset on a restore can be chosen. See [its CHANGELOG](https://github.com/hyperlight-dev/hyperlight/blob/v0.20.0/CHANGELOG.md).
+- The kernel and runtime drivers use Postcard calls, replies and logs with the
   16-byte transport header. Rebuild runtime images with the updated drivers;
   FlatBuffer-based images are incompatible. Both embedded kernels and the native
   test fixture are rebuilt, and snapshot contract 11 requires fresh snapshots.

@@ -34,9 +34,8 @@ use std::time::{Duration, Instant};
 pub use hyperlight_host;
 
 use hyperlight_host::{
-    GuestBinary, HyperlightError, Sandbox, UninitializedSandbox,
+    HyperlightError, Sandbox, SandboxBuilder as VmBuilder,
     func::Registerable,
-    sandbox::SandboxConfiguration,
     sandbox::snapshot::{OciTag, SnapshotOptions},
 };
 
@@ -523,7 +522,7 @@ pub const GUEST_CALL_MAX: usize =
 
 /// Receive buffers posted on the host-to-guest queue, one per descriptor of
 /// Hyperlight's default queue: the guest posts no more than the queue holds.
-const H2G_BUFFERS: usize = SandboxConfiguration::DEFAULT_H2G_QUEUE_SIZE;
+const H2G_BUFFERS: usize = VmBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE;
 
 /// Each host-to-guest receive buffer, sized for [`H2G_BUFFERS`] to carry
 /// 1 MiB and its message header.
@@ -552,10 +551,11 @@ const _: () = {
 /// copies every message out of the pools, so buffer sizes and queue
 /// depths change nothing it measures, past how large a guest function
 /// call can be (see the transport notes in `docs/`).
-fn apply_transport(cfg: &mut SandboxConfiguration) {
-    cfg.set_g2h_pool_pages(G2H_POOL_PAGES);
-    cfg.set_h2g_buffer_size(H2G_BUFFER_SIZE);
-    cfg.set_h2g_pool_pages(H2G_POOL_PAGES);
+fn apply_transport(builder: VmBuilder) -> VmBuilder {
+    builder
+        .guest_to_host_pool_pages(G2H_POOL_PAGES)
+        .host_to_guest_buffer_size(H2G_BUFFER_SIZE)
+        .host_to_guest_pool_pages(H2G_POOL_PAGES)
 }
 
 /// A decoder for one stream of guest console output.  The guest sends
@@ -910,19 +910,18 @@ fn host_tsc_hz() -> u64 {
     })
 }
 
-/// Declare [`GUEST_MSRS`] on a sandbox configuration.
+/// Declare [`GUEST_MSRS`] on a VM builder.
 #[cfg(target_arch = "x86_64")]
-fn apply_guest_msrs(cfg: &mut SandboxConfiguration) -> Result<()> {
-    cfg.guest_msrs(GUEST_MSRS).map_err(|e| {
-        Error::Hyperlight(hyperlight_host::new_error!("declaring guest MSRs: {}", e))
-    })?;
-    Ok(())
+fn apply_guest_msrs(builder: VmBuilder) -> Result<VmBuilder> {
+    builder
+        .guest_msrs(GUEST_MSRS)
+        .map_err(|e| Error::Hyperlight(hyperlight_host::new_error!("declaring guest MSRs: {}", e)))
 }
 
 /// arm64 has no MSRs to declare.
 #[cfg(not(target_arch = "x86_64"))]
-fn apply_guest_msrs(_cfg: &mut SandboxConfiguration) -> Result<()> {
-    Ok(())
+fn apply_guest_msrs(builder: VmBuilder) -> Result<VmBuilder> {
+    Ok(builder)
 }
 
 // ── Windows surrogate processes ────────────────────────────────────────
@@ -1553,8 +1552,8 @@ impl GuestConfig {
 
     /// Register host functions on any [`Registerable`] target.
     ///
-    /// Works for both the init path (`UninitializedSandbox`) and the
-    /// snapshot-restore path (`HostFunctions`).
+    /// Both a boot and a snapshot restore register into a `HostFunctions`
+    /// that the VM builder takes.
     pub fn register(&self, target: &mut impl Registerable) -> Result<()> {
         // Guest console output, uncolored (Hyperlight's own HostPrint wraps
         // it in green ANSI), and captured for programmatic access.
@@ -2338,35 +2337,37 @@ fn assemble_sandbox(
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
-) -> Result<(UninitializedSandbox, GuestConfig)> {
+) -> Result<(VmBuilder, GuestConfig)> {
     let scratch_size = mb_to_bytes(scratch_mb);
     info!(scratch_mb, "guest memory");
-    let mut cfg = SandboxConfiguration::default();
-    cfg.set_scratch_size(scratch_size);
-    apply_transport(&mut cfg);
+    let mut builder = match kernel {
+        Some(path) => {
+            info!(path = %path.display(), "booting external kernel (advanced)");
+            VmBuilder::from_file(path)
+        }
+        None => VmBuilder::from_bytes(KERNEL),
+    };
+    builder = apply_transport(builder.scratch_size(scratch_size));
     if let Some(level) = guest_log_level {
-        cfg.set_max_guest_log_level(level);
+        builder = builder.guest_log_level(level);
     }
 
     // Permit the guest to touch the MSRs the Unikraft kernel programs
-    apply_guest_msrs(&mut cfg)?;
-
-    let guest_binary = match kernel {
-        Some(path) => {
-            info!(path = %path.display(), "booting external kernel (advanced)");
-            GuestBinary::FilePath(path.clone())
-        }
-        None => GuestBinary::Buffer(KERNEL.to_vec()),
-    };
-    let mut usandbox = UninitializedSandbox::new(guest_binary, Some(cfg))?;
+    builder = apply_guest_msrs(builder)?;
 
     let (initrd_base, initrd_size) = if let Some(path) = initrd {
-        let size = usandbox.map_file_cow(path, INITRD_MAP_BASE)?;
+        // The builder maps the file when it builds the sandbox, and the
+        // guest is told the size now: the file's, in host pages, as the
+        // mapping covers it.  A file it cannot map fails the build, as
+        // mapping it here did.
+        builder = builder.mapped_file_cow(path, INITRD_MAP_BASE);
+        let page = page_size::get() as u64;
+        let size = std::fs::metadata(path).map_or(0, |m| m.len().div_ceil(page) * page);
         info!(
             path = %path.display(),
             size,
             gpa = format_args!("{INITRD_MAP_BASE:#x}"),
-            "mapped initrd",
+            "initrd to map at boot",
         );
         (INITRD_MAP_BASE, size)
     } else {
@@ -2414,11 +2415,13 @@ fn assemble_sandbox(
     .with_host_functions(host_functions)
     .with_console(console);
 
-    config.register(&mut usandbox)?;
+    let mut host_funcs = HostFunctions::default();
+    config.register(&mut host_funcs)?;
+    let builder = builder.host_functions(host_funcs);
 
     debug!(cmdline = %config.cmdline, "sandbox created");
 
-    Ok((usandbox, config))
+    Ok((builder, config))
 }
 
 /// Builds and boots a sandbox.
@@ -2966,7 +2969,7 @@ impl SandboxBuilder {
                     }
                     scan.entry
                 });
-                let (usandbox, cfg) = assemble_sandbox(
+                let (builder, cfg) = assemble_sandbox(
                     &kernel,
                     &initrd,
                     &entry,
@@ -2992,7 +2995,7 @@ impl SandboxBuilder {
                 }
                 let sandbox = match cfg
                     .profile
-                    .time("boot: evolve (cold boot)", || usandbox.evolve())
+                    .time("boot: evolve (cold boot)", || builder.build())
                 {
                     Ok(sandbox) => sandbox,
                     Err(e) => {
@@ -3829,14 +3832,14 @@ fn restore_snapshot(
     // layout sizes from the snapshot itself, so we only set the ones we
     // know to match (avoiding a spurious layout-override warning) and let
     // it override scratch.
-    let mut sbcfg = SandboxConfiguration::default();
-    apply_transport(&mut sbcfg);
-    apply_guest_msrs(&mut sbcfg)?;
+    let mut builder = apply_guest_msrs(apply_transport(
+        VmBuilder::from_snapshot(snapshot).host_functions(hf),
+    ))?;
     if let Some(level) = guest_log_level {
-        sbcfg.set_max_guest_log_level(level);
+        builder = builder.guest_log_level(level);
     }
 
-    let sandbox = Sandbox::from_snapshot(snapshot, hf, Some(sbcfg))?;
+    let sandbox = builder.build()?;
     Ok((sandbox, config))
 }
 

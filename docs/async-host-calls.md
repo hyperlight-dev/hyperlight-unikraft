@@ -316,7 +316,7 @@ libraries may independently retry interrupted operations. The kernel's readiness
 waiter retries its idempotent wait after interruption, using the restored sockets;
 it never replays a send or connect. Timers and resource restoration remain separate.
 
-Updated kernels and snapshot contract 14 require fresh snapshots. User handler
+Updated kernels and snapshot contract 15 require fresh snapshots. User handler
 registration rejects kernels without the complete async ABI handshake. This
 change needs no additional rootfs rebuild beyond the existing Python GIL fix.
 
