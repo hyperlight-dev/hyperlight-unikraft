@@ -58,12 +58,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   awaited directly by the async driver. Filesystem calls for a backend mount
   use the shared submission/completion infrastructure and per-operation guest
   buffers. A host directory's mount is served inline and never parked on: the
-  guest is told so (`immediate` in the mount's fstab options), as a thread
-  parked on the host holds its file's lock, which a process that exits meanwhile
-  would leave held or abort on. So I/O on a directory mount is not a scheduling
-  point: a thread that only reads or writes files there runs until it blocks
-  elsewhere or yields. A guest that mounts hostfs itself gets this only with
-  the `immediate` mount option; without it its calls park, hazard included.
+  guest is told so (`immediate` in the mount's fstab options). A backend
+  mount's call is made at once too: the backend's future is polled once and
+  answered in the same VM exit when ready, so the guest thread parks only for
+  a backend that really waits. A file call answered at once makes its thread
+  yield once as the system call returns, so file I/O stays a scheduling point.
+  A process that exits or execs first interrupts its other threads' host waits
+  (`EINTR`) and waits for them to leave the kernel, so none is ended holding a
+  file's lock.
   Boot and non-parkable paths
   remain immediate; custom futures that yield there fail with `EAGAIN`.
   Restore interrupts

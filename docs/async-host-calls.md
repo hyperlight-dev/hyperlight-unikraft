@@ -205,21 +205,16 @@ original typed, immediate calls; mount discovery/configuration remains immediate
 Both paths share typed handlers, mount capabilities, read-only checks, backend
 panic handling and errno conversion. Argument validation completes for the whole
 batch before operations are queued. `FsBackend` methods return object-safe
-`FsFuture<'a, T>` boxed `Send` futures. The driver awaits custom backend futures
-directly outside VM entry; only the local-directory adapter offloads blocking
+`FsFuture<'a, T>` boxed `Send` futures. A backend mount's call is made at once (`fs_*_try`): the host polls the backend's future once and answers in the same VM exit when it is ready, so the guest thread parks only for a backend that actually waits; the driver then awaits the future outside VM entry. Only the local-directory adapter offloads blocking
 OS work to Tokio's blocking pool.
 Independent files can progress concurrently; guest vnode locks retain same-vnode
 serialization. No global filesystem ordering or transactional snapshot is added.
 Large operations still transfer in chunks, with caller-owned buffers surviving
 scheduler switches.
 
-Boot and non-parkable calls still use the immediate dispatcher, and so does
-every call for a host directory's mount: the guest is told which mounts answer
-at once (`immediate` in the mount's fstab options) and never parks on those,
-since a parked thread holds vnode locks an exiting process would strand. Local directory
-mounts execute inline; custom backend futures are polled once and must be ready.
-A pending future is dropped, logged and reported as `EAGAIN`, never waited for
-with a hidden `block_on`. `boot()` remains synchronous.
+Boot and non-parkable calls still use the immediate dispatcher, and so does every call for a host directory's mount: the guest is told which mounts answer at once (`immediate` in the mount's fstab options) and never parks on those. A file call answered at once, on either kind of mount, makes its thread yield once as the system call returns, with no lock held. Local directory mounts execute inline. On the plain typed calls a custom backend future is polled once and must be ready: a pending one is dropped, logged and reported as `EAGAIN`, never waited for with a hidden `block_on`. `boot()` remains synchronous.
+
+A parked thread holds whatever lock generic code took around the call (a vnode lock, a socket's file lock). A process that exits or execs therefore first completes its other threads' interruptible waits with `EINTR`, refuses them new waits, and blocks until none is left; each of those threads stops as its system call returns.
 
 Dropping a wait drops the backend future. Custom implementations must make
 cancellation release their resources; effects already performed cannot be undone.
