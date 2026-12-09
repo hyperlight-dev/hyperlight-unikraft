@@ -101,7 +101,7 @@ impl HostCalls {
                 .map_err(crate::Error::Wait)?,
         };
         let profile = profile::Profile::new();
-        hostfs::register(&mut calls, mounts, &profile)?;
+        hostfs::register(&mut calls, mounts, &profile, &inbox)?;
         hostnet::register(&mut calls, &net, &profile, &inbox)?;
         Ok(calls)
     }

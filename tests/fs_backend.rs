@@ -475,9 +475,11 @@ async fn snapshot_does_not_replay_a_pending_read_against_the_original_backend() 
     memory.write("file", Some(0), b"original").await.unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
+    // Never ready: the guest's read is still waiting when the snapshot is
+    // taken (one that is ready is answered at once, and nothing is pending).
     *memory.read_hook.lock().unwrap() = Some(Arc::new(move |_, _| {
         count.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Box::pin(std::future::pending())
     }));
     let mut original = SandboxBuilder::from_initrd(require_rootfs("python"))
         .scratch_mb(256)
@@ -489,7 +491,7 @@ async fn snapshot_does_not_replay_a_pending_read_against_the_original_backend() 
         .await
         .unwrap();
     original.submit("print('read', f.read(1))").unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     let snapshot = original.snapshot().unwrap();
     let replacement = Memory::new(1024);
     replacement
@@ -513,12 +515,12 @@ async fn snapshot_does_not_replay_a_pending_read_against_the_original_backend() 
             other => panic!("unexpected restore result: {other:?}"),
         }
     }
-    assert_eq!(reads.load(Ordering::SeqCst), 0, "restore ran the old read");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "restore ran the old read");
     // Python retries EINTR itself, submitting fresh work to the replacement.
     assert_eq!(replacement_reads.load(Ordering::SeqCst), 1);
     assert!(restored.drain_output().contains("read b'r'"));
     drop(original);
-    assert_eq!(reads.load(Ordering::SeqCst), 0, "drop ran the queued read");
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "drop ran the old read");
 }
 
 /// A read that is ready only for a caller that waits: polled once, as a
@@ -533,7 +535,7 @@ fn yields_once() -> ReadHook {
 }
 
 #[tokio::test]
-async fn a_directory_mount_is_not_parked_on_and_a_backend_mount_is() {
+async fn a_directory_mount_is_not_parked_on_and_a_backend_mount_only_while_it_is_not_ready() {
     let dir = common::temp_dir("fs-immediate");
     std::fs::write(dir.path().join("file"), b"directory").unwrap();
     let memory = Memory::new(1024);
@@ -543,7 +545,7 @@ async fn a_directory_mount_is_not_parked_on_and_a_backend_mount_is() {
         .scratch_mb(256)
         .profile(true)
         .mount(Mount::rw(dir.path(), "/mnt/dir"))
-        .mount(Mount::backend(memory, "/mnt/mem", false))
+        .mount(Mount::backend(memory.clone(), "/mnt/mem", false))
         .boot()
         .unwrap();
 
@@ -562,13 +564,28 @@ async fn a_directory_mount_is_not_parked_on_and_a_backend_mount_is() {
         .run("print('mem', open('/mnt/mem/file', 'rb').read())")
         .await
         .unwrap();
+    // The backend is asked at once, and waited for as it is not ready.
     let report = sandbox.profile().report();
+    assert!(report.contains("host fs_read_bytes_try "), "{report}");
     assert!(report.contains("async fs_read_bytes "), "{report}");
-    assert!(!report.contains("host fs_"), "{report}");
+    assert!(!report.contains("host fs_read_bytes "), "{report}");
+
+    // One that is ready answers in that same call: nothing waits.
+    *memory.read_hook.lock().unwrap() = None;
+    sandbox.profile().reset();
+    sandbox
+        .run("print('ready', open('/mnt/mem/file', 'rb').read())")
+        .await
+        .unwrap();
+    let report = sandbox.profile().report();
+    assert!(report.contains("host fs_read_bytes_try "), "{report}");
+    assert!(!report.contains("async fs_"), "{report}");
+    assert!(!report.contains("host fs_read_bytes "), "{report}");
 
     let out = sandbox.drain_output();
     assert!(out.contains("dir b'directory'"), "{out:?}");
     assert!(out.contains("mem b'backend'"), "{out:?}");
+    assert!(out.contains("ready b'backend'"), "{out:?}");
 }
 
 #[tokio::test]
@@ -619,6 +636,83 @@ async fn a_restore_takes_whether_to_park_from_its_own_mounts() {
     assert!(report.contains("host fs_read_bytes "), "{report}");
     assert!(!report.contains("async fs_"), "{report}");
     assert!(restored.drain_output().contains("read b'directory'"));
+}
+
+/// `submit` enters the guest outside a runtime: a backend that needs one for
+/// its first poll (a timer, a socket) is not polled there, but by the driver.
+#[test]
+fn a_backend_is_first_polled_in_a_runtime_even_after_a_submit_outside_one() {
+    let memory = Memory::new(1024);
+    memory
+        .nodes
+        .lock()
+        .unwrap()
+        .insert("file".into(), Some(b"backend".to_vec()));
+    *memory.read_hook.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            Ok(())
+        })
+    }));
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .mount(Mount::backend(memory, "/mnt/mem", false))
+        .boot()
+        .unwrap();
+    sandbox
+        .submit("print('read', open('/mnt/mem/file', 'rb').read())")
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        while sandbox.step().await.unwrap() != hyperlight_unikraft::Yield::CallDone {}
+    });
+    let out = sandbox.drain_output();
+    assert!(out.contains("read b'backend'"), "{out:?}");
+}
+
+/// A process that exits while one of its threads waits on the backend must
+/// not take the file with it: the thread waits under the file's lock, and
+/// ended there it would leave the lock held for every other process.
+#[tokio::test]
+async fn a_process_exiting_with_a_thread_waiting_on_the_backend_leaves_the_file_usable() {
+    let memory = Memory::new(1024);
+    memory.write("file", Some(0), b"backend").await.unwrap();
+    // The first read never completes; later ones do.
+    let first = std::sync::atomic::AtomicBool::new(true);
+    *memory.read_hook.lock().unwrap() = Some(Arc::new(move |_, _| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
+    }));
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .mount(Mount::backend(memory, "/mnt/mem", false))
+        .boot()
+        .unwrap();
+    let code = r#"
+import subprocess, sys
+child = """
+import os, threading, time
+f = open('/mnt/mem/file', 'rb', buffering=0)
+threading.Thread(target=f.read, daemon=True).start()
+time.sleep(0.2)
+os._exit(7)
+"""
+print('child', subprocess.run([sys.executable, '-c', child]).returncode)
+print('read', open('/mnt/mem/file', 'rb').read())
+"#;
+    tokio::time::timeout(std::time::Duration::from_secs(20), sandbox.run(code))
+        .await
+        .expect("the guest hung on the file")
+        .unwrap();
+    let out = sandbox.drain_output();
+    assert!(out.contains("child 7"), "{out:?}");
+    assert!(out.contains("read b'backend'"), "{out:?}");
 }
 
 impl Memory {

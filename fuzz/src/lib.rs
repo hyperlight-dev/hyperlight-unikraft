@@ -105,6 +105,14 @@ impl RawCall {
             }
             Err(name) => name,
         };
+        // A filesystem call's `_try` twin may leave its operation running on
+        // the blocking pool, behind the target's back: the target checks
+        // the mount as soon as a call returns. The plain call runs the same
+        // handler to its end.
+        let name = match name.strip_suffix("_try") {
+            Some(plain) if plain.starts_with("fs_") => plain.to_string(),
+            _ => name,
+        };
         let types: Vec<ParameterType> = self.args.iter().map(ParameterType::from).collect();
         let fits = calls
             .parameter_types(&name)

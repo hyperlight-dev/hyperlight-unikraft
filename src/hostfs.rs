@@ -55,10 +55,42 @@ type PrepareOperation = Arc<
 >;
 pub(crate) type BatchFunctions = std::collections::BTreeMap<&'static str, PrepareOperation>;
 
-// Register the same typed implementation on both paths. Preparing an async
-// operation validates and owns its arguments without accessing the filesystem.
+/// What a filesystem function answers when it could not be run at all: its
+/// status, and for a reply that carries more, nothing after it (`fs_list`
+/// reads an entry count there).
+trait Refusal {
+    fn refusal(code: i32) -> Vec<u8>;
+}
+
+impl Refusal for i32 {
+    fn refusal(code: i32) -> Vec<u8> {
+        code.to_le_bytes().to_vec()
+    }
+}
+
+impl Refusal for Vec<u8> {
+    fn refusal(code: i32) -> Vec<u8> {
+        let mut reply = code.to_le_bytes().to_vec();
+        reply.extend_from_slice(&0u32.to_le_bytes());
+        reply
+    }
+}
+
+// Register the same typed implementation three ways. Preparing an
+// operation validates and owns its arguments without accessing the
+// filesystem.
+//
+//   `name`      for a guest thread that cannot wait: polled once, a backend
+//               that is not ready is `EAGAIN`.
+//   `name_try`  for one that can: polled once here, and the reply is the
+//               result when that was enough. Otherwise the operation is
+//               kept running and the reply names the request the guest
+//               thread then waits for. So a backend that is always ready
+//               never makes the guest halt, and one that is not costs no
+//               more than a batched submission would.
+//   the batch   for a kernel that queues its filesystem calls.
 macro_rules! register_fs {
-    ($target:expr, $batch:expr, $profile:expr, $mounts:ident, $name:literal,
+    ($target:expr, $batch:expr, $profile:expr, $inbox:expr, $mounts:ident, $name:literal,
      move |$($arg:ident: $ty:ty),* $(,)?| -> hyperlight_host::Result<$ret:ty> $body:block $(,)?) => {{
         let handler = Arc::new(move |immediate, $($arg: $ty),*| {
             let $mounts = Mounts { entries: $mounts.entries.clone(), immediate };
@@ -75,32 +107,77 @@ macro_rules! register_fs {
                 hyperlight_host::HyperlightError::Error("immediate filesystem dispatcher yielded".into())
             })?
         })?;
+        // The reply of a call that may wait: a 0, then the typed result.
+        let operation = Arc::new(move |$($arg: $ty),*| -> BatchOperation {
+            let handler = handler.clone();
+            Box::pin(async move {
+                let result = handler(false, $($arg),*).await.map_err(io::Error::other)?;
+                let value = hyperlight_host::func::SupportedReturnType::into_value(result);
+                let bytes = match value {
+                    hyperlight_host::func::ReturnValue::Int(value) => value.to_le_bytes().to_vec(),
+                    hyperlight_host::func::ReturnValue::VecBytes(bytes) => bytes,
+                    _ => return Err(io::Error::other("invalid filesystem return type")),
+                };
+                let mut reply = vec![0];
+                if bytes.len() >= HOST_CALL_MAX {
+                    // fs_list also requires an entry count on error.
+                    reply.extend_from_slice(&(-errno::EOVERFLOW).to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes());
+                } else {
+                    reply.extend_from_slice(&bytes);
+                }
+                Ok(reply)
+            })
+        });
+        let prof = $profile.clone();
+        let inbox = $inbox.clone();
+        let attempt = operation.clone();
+        $target.register_host_function(concat!($name, "_try"), move |$($arg: $ty),*| -> hyperlight_host::Result<Vec<u8>> {
+            let _profile = prof.host(concat!($name, "_try"));
+            let mut operation = attempt($($arg),*);
+            // Room for it first: an operation refused once it has run in
+            // part would leave the guest an error for work half done.
+            if let Err(error) = inbox.lock().unwrap().check_capacity(1) {
+                tracing::warn!(%error, "hostfs: cannot keep a filesystem call waiting");
+                let mut reply = vec![0];
+                reply.extend(<$ret as Refusal>::refusal(-errno::ENOBUFS));
+                return Ok(reply);
+            }
+            // The first poll is made here, during the VM entry, and only in
+            // a Tokio runtime: a backend may need one to make a timer or a
+            // socket, and `submit` enters the guest without. There the
+            // operation is left for the driver, as a batched one is.
+            let first = if tokio::runtime::Handle::try_current().is_ok() {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                operation.as_mut().poll(&mut cx)
+            } else {
+                std::task::Poll::Pending
+            };
+            match first {
+                std::task::Poll::Ready(reply) => reply.map_err(|error| {
+                    hyperlight_host::HyperlightError::Error(error.to_string())
+                }),
+                std::task::Poll::Pending => {
+                    let prof = prof.clone();
+                    inbox
+                        .lock()
+                        .unwrap()
+                        .submit_fallible_reply(std::future::poll_fn(move |cx| {
+                            prof.time(concat!("async ", $name), || operation.as_mut().poll(cx))
+                        }))
+                        .map(crate::async_calls::pending_reply)
+                        .map_err(hyperlight_host::HyperlightError::Error)
+                }
+            }
+        })?;
         let prof = $profile.clone();
         $batch.insert($name, Arc::new(move |params| {
             let ($($arg,)*) = <($($ty,)*) as hyperlight_host::func::ParameterTuple>::from_value(params)?;
-            let handler = handler.clone();
+            let mut operation = operation($($arg),*);
             let prof = prof.clone();
-            Ok(Box::pin(async move {
-                    let mut operation = Box::pin(handler(false, $($arg),*));
-                    let result = std::future::poll_fn(|cx| {
-                        prof.time(concat!("async ", $name), || operation.as_mut().poll(cx))
-                    }).await.map_err(io::Error::other)?;
-                    let value = hyperlight_host::func::SupportedReturnType::into_value(result);
-                    let bytes = match value {
-                        hyperlight_host::func::ReturnValue::Int(value) => value.to_le_bytes().to_vec(),
-                        hyperlight_host::func::ReturnValue::VecBytes(bytes) => bytes,
-                        _ => return Err(io::Error::other("invalid filesystem return type")),
-                    };
-                    let mut reply = vec![0];
-                    if bytes.len() >= HOST_CALL_MAX {
-                        // fs_list also requires an entry count on error.
-                        reply.extend_from_slice(&(-errno::EOVERFLOW).to_le_bytes());
-                        reply.extend_from_slice(&0u32.to_le_bytes());
-                    } else {
-                        reply.extend_from_slice(&bytes);
-                    }
-                    Ok(reply)
-            }) as BatchOperation)
+            Ok(Box::pin(std::future::poll_fn(move |cx| {
+                prof.time(concat!("async ", $name), || operation.as_mut().poll(cx))
+            })) as BatchOperation)
         }) as PrepareOperation);
     }};
 }
@@ -225,8 +302,13 @@ impl DirEntry {
 /// panic in a method is caught (unless the host is built with
 /// `panic = "abort"`), and the guest told `EIO`.
 ///
-/// Methods return [`FsFuture`]s, polled outside VM entry while the calling
-/// guest thread waits. They must not block the executor. Independent guest
+/// Methods return [`FsFuture`]s. One is polled a first time as the guest
+/// makes the call, and its result returned at once if that completes it, so
+/// a backend that is always ready never makes the guest wait. Otherwise it
+/// is polled by the sandbox's driver, outside VM entry, while the calling
+/// guest thread waits and the rest of the guest runs. (Entered outside a
+/// Tokio runtime, as by [`submit`](crate::Sandbox::submit), the guest's
+/// call does not poll at all.) Methods must not block the executor. Independent guest
 /// threads can issue concurrent operations. Dropping a wait drops its future,
 /// but cannot undo effects the backend has already performed.
 ///
@@ -677,6 +759,7 @@ pub(crate) fn register(
     target: &mut impl Registerable,
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
+    inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
 ) -> crate::Result<Arc<BatchFunctions>> {
     let mut batch = BatchFunctions::new();
     let mut opened = Vec::with_capacity(mounts.len());
@@ -711,6 +794,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_stat",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
@@ -753,6 +837,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_read_bytes",
             move |mount_idx: i32,
@@ -789,6 +874,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_write_bytes",
             move |mount_idx: i32,
@@ -815,6 +901,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_mkdir",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<i32> {
@@ -835,6 +922,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_unlink",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<i32> {
@@ -855,6 +943,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_truncate",
             move |mount_idx: i32, path: String, length: u64| -> hyperlight_host::Result<i32> {
@@ -892,6 +981,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_list",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
@@ -946,6 +1036,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_rename",
             move |mount_idx: i32, from: String, to: String| -> hyperlight_host::Result<i32> {
@@ -966,6 +1057,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_symlink",
             move |mount_idx: i32,
@@ -993,6 +1085,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_readlink",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
@@ -1023,6 +1116,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_link",
             move |mount_idx: i32, src: String, dst: String| -> hyperlight_host::Result<i32> {
@@ -1043,6 +1137,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_chmod",
             move |mount_idx: i32, path: String, mode: i32| -> hyperlight_host::Result<i32> {
@@ -1073,6 +1168,7 @@ pub(crate) fn register(
             target,
             batch,
             profile,
+            inbox,
             mounts,
             "fs_set_times",
             move |mount_idx: i32,

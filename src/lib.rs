@@ -1843,7 +1843,7 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
+        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -3418,7 +3418,9 @@ impl AppSandbox {
     /// how to keep the boundaries for yourself: to talk to a server the
     /// script started, or to checkpoint in the middle of the call.
     /// Queued host calls are not polled here, even outside a Tokio runtime;
-    /// await [`step`](Self::step) to drive them.
+    /// await [`step`](Self::step) to drive them. (Inside a runtime, a
+    /// filesystem backend is asked once as the guest makes its call, and a
+    /// result that is ready is the guest's at once.)
     /// Socket creation and listener setup can themselves queue host calls.
     /// Wait for an explicit guest readiness signal before connecting a peer;
     /// returning from `submit` does not mean the server is listening yet.
