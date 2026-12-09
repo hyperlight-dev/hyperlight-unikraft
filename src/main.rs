@@ -145,6 +145,15 @@ struct SaveArgs {
     #[arg(long = "port", value_name = "PORT|LOW-HIGH|all")]
     ports: Vec<PortSpec>,
 
+    /// Set an environment variable the guest boots with (repeatable), for
+    /// what reads it once, so that the snapshot has what it made of it: a
+    /// runtime's startup options (PYTHONOPTIMIZE, JAVA_TOOL_OPTIONS), a
+    /// program without a runtime driver, the --warm-exec code. A runtime
+    /// driver takes the environment again for each call, from
+    /// `snapshot run --env` once restored. Format: KEY=VALUE.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    envs: Vec<String>,
+
     /// A resolver configuration file to install as the guest's
     /// /etc/resolv.conf before the snapshot is taken.
     #[arg(long = "resolv-conf", value_name = "FILE")]
@@ -638,6 +647,7 @@ async fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
     let mounts = parse_mounts(&args.mounts)?;
     let (policy, listen) =
         parse_net_policy(args.net, &args.net_allow, &args.net_block, &args.ports)?;
+    let envs = parse_envs(&args.envs)?;
     // The guest's memory, as `hluk run` sizes it: the size the runtime
     // image is tested with, by name for --runtime, by the rootfs's marker
     // or driver otherwise, or what the memory limit leaves for `max`.
@@ -672,6 +682,9 @@ async fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
     }
     if let Some(listen) = listen {
         builder = builder.listen_ports(listen);
+    }
+    for (key, value) in envs {
+        builder = builder.env(key, value);
     }
     if let Some(rc) = read_resolv_conf(args.resolv_conf.as_ref())? {
         builder = builder.resolv_conf(rc);
