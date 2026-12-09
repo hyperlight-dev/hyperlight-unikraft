@@ -514,3 +514,42 @@ async fn dotnet_jit_handler_example() {
         r#"{"greeting":"Hello, again!","calls":2}"#
     );
 }
+
+/// A null dereference and a division by zero in JIT-compiled code are
+/// hardware faults the runtime turns into exceptions: its SIGSEGV/SIGFPE
+/// handler, on the alternate stack, moves to the thread's stack and leaves
+/// without returning, so each catch depends on that leaving nothing behind
+/// that breaks the next one.
+#[tokio::test]
+async fn dotnet_jit_catches_repeated_hardware_exceptions() {
+    let rootfs = require_rootfs("dotnet-jit");
+    let mut sandbox = SandboxBuilder::from_initrd(rootfs)
+        .scratch_mb(768)
+        .boot()
+        .unwrap();
+    sandbox
+        .run(
+            r#"int nre = 0, dbz = 0;
+for (int i = 0; i < 1000; i++) {
+    try { Faults.Len(Faults.S); } catch (NullReferenceException) { nre++; }
+    try { Faults.Div(i, Faults.Zero); } catch (DivideByZeroException) { dbz++; }
+}
+Console.WriteLine($"caught nre={nre} dbz={dbz}");
+
+static class Faults {
+    public static string S = null;
+    public static int Zero = 0;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    public static int Len(string s) => s.Length;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    public static int Div(int a, int b) => a / b;
+}"#,
+        )
+        .await
+        .unwrap();
+    let output = sandbox.drain_output();
+    assert!(
+        output.contains("caught nre=1000 dbz=1000"),
+        "expected 1000 of each exception caught, got: {output:?}"
+    );
+}
