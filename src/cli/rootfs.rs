@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -223,9 +223,60 @@ pub fn find_snapshot(stamp: &str) -> Result<Option<PathBuf>, String> {
     Ok(stamped.then_some(slot))
 }
 
+/// In a snapshot's directory, the file whose modification time is when a
+/// run last restored from the snapshot.  Apart from the stamp, whose time
+/// says which write of the snapshot it is (see [`snapshot_written`]).
+const USED_FILE: &str = "last-used";
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Record that a run restored from the snapshot in `dir`, for
+/// [`prune_superseded`] of another build to see that it is in use.  Once a
+/// day is enough for a limit counted in days, and spares a restore, which
+/// takes milliseconds, a write.  Returns whether this call was the day's
+/// first.  Best effort: a snapshot nobody can mark is at worst removed and
+/// saved again.
+pub fn mark_used(dir: &Path) -> bool {
+    let marker = dir.join(USED_FILE);
+    let marked_today = fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < DAY);
+    !marked_today
+        && fs::File::create(&marker)
+            .and_then(|f| f.set_modified(SystemTime::now()))
+            .is_ok()
+}
+
+/// When a run last restored from the snapshot in `dir`, or else when it
+/// was saved.
+fn last_used(dir: &Path) -> Option<SystemTime> {
+    fs::metadata(dir.join(USED_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .or_else(|| snapshot_written(dir))
+}
+
+/// How long another build's snapshots of an image stay once no run
+/// restores from them: `$HLUK_SNAPSHOT_KEEP_DAYS`, else
+/// [`UNUSED_KEPT_DAYS`].  `0` removes them at the next look.  A run reads
+/// it before it boots anything, so that a value it cannot read fails
+/// every run alike, not only those that prune.
+pub fn unused_kept_days() -> Result<u64, String> {
+    match std::env::var("HLUK_SNAPSHOT_KEEP_DAYS") {
+        Ok(days) if days.trim().is_empty() => Ok(UNUSED_KEPT_DAYS),
+        Ok(days) => days.trim().parse().map_err(|_| {
+            format!("invalid HLUK_SNAPSHOT_KEEP_DAYS {days:?}: expected a number of days")
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(UNUSED_KEPT_DAYS),
+        Err(e) => Err(format!("invalid HLUK_SNAPSHOT_KEEP_DAYS: {e}")),
+    }
+}
+
 /// When the snapshot in `dir` was written, which tells it from one another
 /// run puts in its place.
-pub fn snapshot_written(dir: &Path) -> Option<std::time::SystemTime> {
+pub fn snapshot_written(dir: &Path) -> Option<SystemTime> {
     fs::metadata(dir.join(STAMP_FILE))
         .and_then(|m| m.modified())
         .ok()
@@ -294,60 +345,149 @@ pub fn remove_abandoned_parts(dir: &Path) {
 /// alone (see `prune_superseded`).
 const ENV_VARIANTS_KEPT: usize = 4;
 
+/// Days another build's snapshot of a pulled image, at this tag or
+/// another, stays after its last restore.  That build may be in use beside this one (a release
+/// beside a development build, an integration pinned to its own hluk), and
+/// removing its snapshot at once would have the two boot and save again
+/// at every switch.  A week unused, it is taken for an upgrade's leftover.
+const UNUSED_KEPT_DAYS: u64 = 7;
+
+/// What [`prune_superseded`] removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Snapshots removed, of every kind.
+    pub count: usize,
+    /// Of those, another build's of the image at another tag, unused for
+    /// `kept_days`, and their size.
+    pub unused: usize,
+    pub unused_bytes: u64,
+    pub kept_days: u64,
+}
+
 /// Remove the snapshots of `stamp`'s rootfs that no run can restore any
 /// more, other than `keep`: those of an earlier version of the file (same
 /// path, different size or mtime: it was rebuilt), and those another hluk
 /// build saved (another `key`: its kernel or host functions, which this
 /// build refuses).  Without the second, every hluk upgrade left a
-/// snapshot of each guest behind for good.  Snapshots of the same file
-/// under other settings (memory, entry, `warm_exec`) are other guests and
-/// stay; of those that differ in their environment alone, the newest
-/// [`ENV_VARIANTS_KEPT`] do.  Returns how many went.
-pub fn prune_superseded(stamp: &str, keep: &Path) -> Result<usize, String> {
-    prune_among(list_snapshots()?, stamp, keep)
+/// snapshot of each guest behind for good.  For a pulled image, another
+/// build's are those of the image at any tag (`--runtime` pulls it at the
+/// tag of hluk's release, so an upgrade gives the guest another rootfs
+/// file), and they go only once no run has restored from them for
+/// `kept_days` ([`unused_kept_days`]): that build may be in use beside
+/// this one.  Snapshots of the same file under other settings (memory,
+/// entry, `warm_exec`) are other guests and stay; of those that differ in
+/// their environment alone, the [`ENV_VARIANTS_KEPT`] last used do.  A
+/// snapshot that cannot be removed (on Windows, one a guest still runs
+/// from) stays for the next look: a save, or a day's first restore.
+pub fn prune_superseded(stamp: &str, keep: &Path, kept_days: u64) -> Result<Pruned, String> {
+    // A stamp names its rootfs by its canonical path.
+    let images = cache_dir()?.join("rootfs");
+    let images = images.canonicalize().unwrap_or(images);
+    Ok(prune_among(
+        list_snapshots()?,
+        stamp,
+        keep,
+        &images,
+        kept_days,
+    ))
 }
 
-/// [`prune_superseded`] over `snapshots`.
-fn prune_among(snapshots: Vec<SnapshotEntry>, stamp: &str, keep: &Path) -> Result<usize, String> {
-    let Some(rootfs) = stamp_field(stamp, "rootfs") else {
-        return Ok(0);
+/// [`prune_superseded`] over `snapshots`, with pulled images cached under
+/// `images`.
+fn prune_among(
+    snapshots: Vec<SnapshotEntry>,
+    stamp: &str,
+    keep: &Path,
+    images: &Path,
+    kept_days: u64,
+) -> Pruned {
+    let mut pruned = Pruned {
+        kept_days,
+        ..Pruned::default()
     };
-    let restorable = |other: &str| {
-        ["key", "size", "mtime"]
+    let Some(rootfs) = stamp_field(stamp, "rootfs") else {
+        return pruned;
+    };
+    let kept = Duration::from_secs(kept_days.saturating_mul(DAY.as_secs()));
+    let same_file = |other: &str| {
+        ["size", "mtime"]
             .iter()
             .all(|k| stamp_field(other, k) == stamp_field(stamp, k))
     };
+    // A pulled image is cached as `<registry>/<repository>/<tag>.cpio` (or
+    // its digest's), so the files beside it are the image at other tags.
+    let image = Path::new(rootfs)
+        .parent()
+        .filter(|dir| dir.starts_with(images));
     // Snapshots keyed by an environment (see `stamp`) differ in it alone:
     // keep the newest few, so runs alternating between a few values all
     // stay warm, but each new value a run passes does not add one for good.
     fn without_env(s: &str) -> Vec<&str> {
         s.lines().filter(|l| !l.starts_with("env=")).collect()
     }
-    let mut pruned = 0;
     let mut variants = Vec::new();
     for entry in snapshots {
-        if entry.dir == keep || stamp_field(&entry.stamp, "rootfs") != Some(rootfs) {
+        if entry.dir == keep {
             continue;
         }
-        if !restorable(&entry.stamp) {
-            fs::remove_dir_all(&entry.dir)
-                .map_err(|e| format!("cannot remove {}: {e}", entry.dir.display()))?;
-            pruned += 1;
-        } else if without_env(&entry.stamp) == without_env(stamp) {
-            let saved = fs::metadata(&entry.dir).and_then(|m| m.modified()).ok();
-            variants.push((saved, entry.dir));
+        let Some(theirs) = stamp_field(&entry.stamp, "rootfs") else {
+            continue;
+        };
+        let ours = theirs == rootfs;
+        let other_build = stamp_field(&entry.stamp, "key") != stamp_field(stamp, "key");
+        // The file as it was before it was rebuilt or pulled again.
+        let rebuilt = ours && !same_file(&entry.stamp);
+        // Another build's snapshot of the pulled image, at this tag (a
+        // development build of the release's version) or another (another
+        // release).  No run of this build restores it, but that build's
+        // still may, so it goes only once none has for `kept`.
+        let unused = other_build
+            && !rebuilt
+            && image.is_some_and(|dir| Path::new(theirs).parent() == Some(dir))
+            && last_used(&entry.dir)
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= kept);
+        // Of a rootfs that was not pulled, another build's goes at once:
+        // it is a project's own file, and each kernel a developer builds
+        // would leave a snapshot of it for the days.
+        if unused || rebuilt || (ours && other_build && image.is_none()) {
+            if remove_snapshot(&entry.dir) {
+                pruned.count += 1;
+                if unused {
+                    pruned.unused += 1;
+                    pruned.unused_bytes += entry.bytes;
+                }
+            }
+        } else if ours && without_env(&entry.stamp) == without_env(stamp) {
+            let used = last_used(&entry.dir)
+                .or_else(|| fs::metadata(&entry.dir).and_then(|m| m.modified()).ok());
+            variants.push((used, entry.dir));
         }
     }
-    // Newest first; past the few kept (ours is one of them), they go.
+    // Last used first; past the few kept (ours is one of them), they go.
     variants.sort_by_key(|v| std::cmp::Reverse(v.0));
-    // Best effort: a concurrent run may have pruned one first, or (on
-    // Windows) have one open; the next save tries again.
     for (_, dir) in variants.into_iter().skip(ENV_VARIANTS_KEPT - 1) {
-        if fs::remove_dir_all(&dir).is_ok() {
-            pruned += 1;
+        if remove_snapshot(&dir) {
+            pruned.count += 1;
         }
     }
-    Ok(pruned)
+    pruned
+}
+
+/// Remove the snapshot in `dir`, whether it could be.  Best effort: a
+/// concurrent run may have removed it first, or (on Windows) a guest may
+/// still run from it, and the run this is part of has its own snapshot
+/// and goes on; the next look tries again.  It is moved aside first, so
+/// that a removal that fails half way leaves a `.part` directory for
+/// [`remove_abandoned_parts`], not a snapshot without its stamp that
+/// nothing lists or removes.
+fn remove_snapshot(dir: &Path) -> bool {
+    let gone = dir.with_extension("gone.part");
+    if fs::rename(dir, &gone).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir_all(&gone);
+    true
 }
 
 /// One `key=value` line of a stamp.
@@ -646,10 +786,163 @@ mod tests {
             entry("other-rootfs", stamp("k0", "/s.cpio", 2, 256)),
         ];
         let keep = dir.path().join("ours");
-        assert_eq!(prune_among(snapshots, &ours, &keep), Ok(2));
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images(), 7).count, 2);
         let left = |name: &str| dir.path().join(name).exists();
         assert!(left("ours") && left("other-guest") && left("other-rootfs"));
         assert!(!left("rebuilt") && !left("old-hluk"));
+    }
+
+    /// A restore marks its snapshot once a day, and a snapshot never
+    /// restored from counts from when it was saved.
+    #[test]
+    fn a_restore_marks_its_snapshot_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = std::fs::File::create(dir.path().join(STAMP_FILE)).unwrap();
+        let saved = SystemTime::now() - DAY * 9;
+        stamp.set_modified(saved).unwrap();
+        let age = |at: SystemTime| at.elapsed().unwrap();
+        assert!(age(last_used(dir.path()).unwrap()) >= DAY * 9);
+
+        assert!(mark_used(dir.path()));
+        assert!(age(last_used(dir.path()).unwrap()) < DAY);
+        assert!(!mark_used(dir.path()));
+
+        let marker = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(USED_FILE))
+            .unwrap();
+        marker.set_modified(SystemTime::now() - DAY * 2).unwrap();
+        assert!(mark_used(dir.path()));
+        // The stamp's time, which names this write of the snapshot, stays.
+        assert!(age(snapshot_written(dir.path()).unwrap()) >= DAY * 9);
+    }
+
+    /// Where the tests' stamps have pulled images cached.
+    fn images() -> PathBuf {
+        PathBuf::from("/cache/rootfs")
+    }
+
+    /// `--runtime` pulls an image at the tag of hluk's release, so after an
+    /// upgrade the guest's rootfs is another file: the snapshots another
+    /// build saved of the image at another tag go too, once unused for the
+    /// days given.  One that build restored since stays (it is in use
+    /// beside this one), as do this build's of another tag (a project
+    /// pinned to it), another build's of another image, and of a file
+    /// beside a rootfs that was not pulled.
+    #[test]
+    fn prune_drops_what_another_build_saved_of_the_image_at_any_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = |key: &str, rootfs: &Path| {
+            format!(
+                "key={key}\nrootfs={}\nsize=1\nmtime=1\nscratch_mb=256\nentry=\nwarm_exec=\"\"\n",
+                rootfs.display()
+            )
+        };
+        let entry = |name: &str, stamp: String| {
+            let d = dir.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            SnapshotEntry {
+                dir: d,
+                stamp,
+                bytes: 10,
+            }
+        };
+        // Last restored from `days` ago.
+        let used = |entry: SnapshotEntry, days: u64| {
+            let at = SystemTime::now() - DAY * days as u32;
+            let marker = std::fs::File::create(entry.dir.join(USED_FILE)).unwrap();
+            marker.set_modified(at).unwrap();
+            entry
+        };
+        let pulled = |runtime: &str, tag: &str| {
+            images()
+                .join("ghcr.io")
+                .join("o")
+                .join("r")
+                .join(runtime)
+                .join(format!("{tag}.cpio"))
+        };
+        let ours = stamp("k1", &pulled("python", "initrd-v0.22.0"));
+        let snapshots = vec![
+            entry("ours", ours.clone()),
+            used(
+                entry(
+                    "before-upgrade",
+                    stamp("k0", &pulled("python", "initrd-v0.21.0")),
+                ),
+                7,
+            ),
+            used(
+                entry(
+                    "dev-build",
+                    stamp("k2", &pulled("python", "initrd-dev-44ee170")),
+                ),
+                30,
+            ),
+            used(
+                entry("in-use", stamp("k3", &pulled("python", "initrd-v0.20.0"))),
+                6,
+            ),
+            used(
+                entry("pinned", stamp("k1", &pulled("python", "initrd-v0.21.0"))),
+                30,
+            ),
+            // A development build of this release's version: same tag.
+            used(
+                entry(
+                    "same-tag-in-use",
+                    stamp("k4", &pulled("python", "initrd-v0.22.0")),
+                ),
+                1,
+            ),
+            used(
+                entry(
+                    "same-tag-unused",
+                    stamp("k5", &pulled("python", "initrd-v0.22.0")),
+                ),
+                8,
+            ),
+            used(
+                entry(
+                    "other-image",
+                    stamp("k0", &pulled("node", "initrd-v0.21.0")),
+                ),
+                30,
+            ),
+        ];
+        let keep = dir.path().join("ours");
+        assert_eq!(
+            prune_among(snapshots, &ours, &keep, &images(), 7),
+            Pruned {
+                count: 3,
+                unused: 3,
+                unused_bytes: 30,
+                kept_days: 7,
+            }
+        );
+        let left = |name: &str| dir.path().join(name).exists();
+        assert!(left("ours") && left("pinned") && left("other-image"));
+        assert!(left("in-use") && left("same-tag-in-use"));
+        assert!(!left("before-upgrade") && !left("dev-build") && !left("same-tag-unused"));
+
+        // No days of grace: what another build uses goes too.
+        let snapshots = vec![used(
+            SnapshotEntry {
+                dir: dir.path().join("in-use"),
+                stamp: stamp("k3", &pulled("python", "initrd-v0.20.0")),
+                bytes: 10,
+            },
+            0,
+        )];
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images(), 0).unused, 1);
+        assert!(!left("in-use"));
+
+        let local = Path::new("/project/.hluk");
+        let ours = stamp("k1", &local.join("rootfs.cpio"));
+        let snapshots = vec![entry("beside", stamp("k0", &local.join("other.cpio")))];
+        let snapshots = snapshots.into_iter().map(|e| used(e, 30)).collect();
+        assert_eq!(prune_among(snapshots, &ours, &keep, &images(), 7).count, 0);
+        assert!(left("beside"));
     }
 
     /// A saved snapshot moves into an empty slot.  One another run placed

@@ -1138,6 +1138,21 @@ fn host_path(guest: &str, mounts: &[Mount]) -> Option<PathBuf> {
 }
 
 // ── run ──────────────────────────────────────────────────────────
+/// Say what [`rootfs::prune_superseded`] removed of another hluk build's:
+/// aloud, since that build's user is told nowhere else why it boots once
+/// more.
+fn report_unused(pruned: &rootfs::Pruned) {
+    if pruned.unused > 0 {
+        eprintln!(
+            "hluk: removed {} warm snapshot(s) of this image that another hluk build saved \
+             and none has restored for {} days ({:.1} MiB freed); that build saves its own \
+             again on its next run. HLUK_SNAPSHOT_KEEP_DAYS sets the days.",
+            pruned.unused,
+            pruned.kept_days,
+            pruned.unused_bytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+}
 
 pub async fn run(args: RunArgs) -> CliResult<()> {
     // Where the guest comes from: a rootfs or kernel named on the command
@@ -1323,6 +1338,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             return Err("--warm needs a rootfs: a project, --runtime or --initrd".into());
         }
     };
+    let unused_kept_days = rootfs::unused_kept_days()?;
     let mut restored = false;
     // A cached snapshot of this guest that would not load, by when it was
     // written: the one this run saves replaces it, unless another run has
@@ -1341,6 +1357,13 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             Ok(b) => {
                 builder = Some(b);
                 restored = true;
+                // A guest restored every day never saves again, and the
+                // old release's snapshot of it was still within its days
+                // when the upgrade's first run saved this one: look again
+                // on the day's first restore.
+                if rootfs::mark_used(&dir) {
+                    report_unused(&rootfs::prune_superseded(key, &dir, unused_kept_days)?);
+                }
             }
             Err(e) => {
                 info!(error = %e, "cached warm snapshot cannot be used; booting fresh");
@@ -1433,13 +1456,14 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             Ok(_) => {
                 fs::write(part.join(rootfs::STAMP_FILE), &key)?;
                 rootfs::install_snapshot(&part, &slot, &key, unusable)?;
-                let pruned = rootfs::prune_superseded(&key, &slot)?;
+                let pruned = rootfs::prune_superseded(&key, &slot, unused_kept_days)?;
                 info!(
                     elapsed_ms = elapsed_ms(t),
                     path = %slot.display(),
-                    pruned,
+                    pruned = pruned.count,
                     "warm snapshot saved"
                 );
+                report_unused(&pruned);
             }
             // An entry-point program that ran to completion during boot
             // leaves nothing to warm; the run still reports how it ended.
