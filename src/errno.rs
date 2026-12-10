@@ -66,9 +66,9 @@ pub const EDQUOT: i32 = 122;
 #[cfg(target_os = "linux")]
 pub const EHWPOISON: i32 = 133;
 
-// Only the Windows and macOS translation tables need these.
-#[cfg(target_vendor = "apple")]
 pub const ENOSYS: i32 = 38;
+
+// Only the Windows and macOS translation tables need these.
 #[cfg(target_vendor = "apple")]
 pub const EILSEQ: i32 = 84;
 #[cfg(target_vendor = "apple")]

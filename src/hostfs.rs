@@ -45,6 +45,7 @@ use futures::{FutureExt, future::BoxFuture};
 use hyperlight_host::func::Registerable;
 use tracing::{debug, trace};
 
+use crate::hostfs_map::FileMaps;
 use crate::{HOST_CALL_MAX, Mount, errno};
 
 pub(crate) type BatchOperation = BoxFuture<'static, io::Result<Vec<u8>>>;
@@ -93,7 +94,12 @@ macro_rules! register_fs {
     ($target:expr, $batch:expr, $profile:expr, $inbox:expr, $mounts:ident, $name:literal,
      move |$($arg:ident: $ty:ty),* $(,)?| -> hyperlight_host::Result<$ret:ty> $body:block $(,)?) => {{
         let handler = Arc::new(move |immediate, $($arg: $ty),*| {
-            let $mounts = Mounts { entries: $mounts.entries.clone(), immediate };
+            let $mounts = Mounts {
+                entries: $mounts.entries.clone(),
+                maps: $mounts.maps.clone(),
+                mapped: $mounts.mapped.clone(),
+                immediate,
+            };
             async move {
                 let result: hyperlight_host::Result<$ret> = async move { $body }.await;
                 result
@@ -370,6 +376,28 @@ pub trait FsBackend: Send + Sync {
     ) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    /// The host file that holds `path`'s contents, opened for reading, for
+    /// a mount made with [`Mount::mapped`](crate::Mount::mapped): the guest
+    /// then reads the file's pages from the host's page cache by itself
+    /// instead of calling [`read`](Self::read).  `None`, the default, for a
+    /// path that is not a host file, or not to be mapped; it is then read
+    /// through `read` as on any mount.
+    ///
+    /// Only for a file whose bytes are what `read` would return, at the
+    /// same offsets, and stay so: [`write`](Self::write) and
+    /// [`truncate`](Self::truncate) must change that same file in place
+    /// (a backend that replaces a file by renaming another over it must
+    /// not hand it out), and nothing but this sandbox may make it shorter
+    /// while the guest has it open (see `docs/fs.md`).  The call is made
+    /// during a VM exit and must not block.
+    ///
+    /// Also called, on any mount of a sandbox that has a mapped one, for
+    /// the paths of a rename and of an unlink, a directory's included: the
+    /// file they name may be one the guest has mapped through another
+    /// mount, and is told by what is returned here.
+    fn map_file(&self, _path: &str) -> io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
 }
 
 /// An object-safe, sendable filesystem operation that may borrow its buffers.
@@ -406,6 +434,18 @@ impl DirBackend {
             file.seek(SeekFrom::Start(offset))?;
         }
         file.read(buf)
+    }
+
+    /// The file at `path`, for [`FsBackend::map_file`]: resolved beneath
+    /// the mount, as a read's path is, and the file every read and write
+    /// of that path goes to.  A directory too (a rename of one is told by
+    /// it); nothing else, since opening a FIFO waits for its other end.
+    pub fn map_file(&self, path: &str) -> io::Result<Option<std::fs::File>> {
+        let kind = self.0.metadata(beneath(path))?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Ok(None);
+        }
+        Ok(Some(self.0.open(beneath(path))?.into_std()))
     }
 
     fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()> {
@@ -574,6 +614,10 @@ impl FsBackend for AsyncDirBackend {
     directory_operation!(chmod(path), mode: u32 => ());
     directory_operation!(set_times(path), accessed: Option<SystemTime>, modified: Option<SystemTime> => ());
 
+    fn map_file(&self, path: &str) -> io::Result<Option<std::fs::File>> {
+        self.directory.map_file(path)
+    }
+
     fn read<'a>(&'a self, path: &'a str, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             if self.immediate {
@@ -642,6 +686,10 @@ fn open_backend(mount: &Mount) -> crate::Result<Backend> {
 /// The mounts a guest's `fs_*` calls name by index.
 struct Mounts {
     entries: Arc<Vec<(Backend, bool)>>,
+    /// The files mapped into the guest, if any mount maps its files.
+    maps: Option<Arc<FileMaps>>,
+    /// Which mounts the guest may ask for mappings on, by index.
+    mapped: Arc<Vec<bool>>,
     immediate: bool,
 }
 
@@ -760,6 +808,7 @@ pub(crate) fn register(
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
     inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
+    maps: Option<&Arc<FileMaps>>,
 ) -> crate::Result<Arc<BatchFunctions>> {
     let mut batch = BatchFunctions::new();
     let mut opened = Vec::with_capacity(mounts.len());
@@ -774,8 +823,11 @@ pub(crate) fn register(
             "hostfs: opened mount",
         );
     }
+    let mapped: Arc<Vec<bool>> = Arc::new(mounts.iter().map(|m| m.mapped).collect());
     let mounts = Arc::new(Mounts {
         entries: Arc::new(opened),
+        maps: maps.cloned(),
+        mapped,
         immediate: false,
     });
 
@@ -884,12 +936,17 @@ pub(crate) fn register(
                   data: Vec<u8>|
                   -> hyperlight_host::Result<i32> {
                 let offset = (append == 0).then_some(offset);
-                Ok(status(
-                    mounts
-                        .writable(mount_idx)
-                        .map(|b| async move { b.write(&path, offset, &data).await }),
-                )
-                .await)
+                let written = status(mounts.writable(mount_idx).map(|b| {
+                    let (path, data) = (&path, &data);
+                    async move { b.write(path, offset, data).await }
+                }))
+                .await;
+                // The file may be longer now: say so to a guest that has
+                // it mapped, before it reads again.
+                if let Some(maps) = &mounts.maps {
+                    maps.wrote(mount_idx, &path);
+                }
+                Ok(written)
             },
         );
     }
@@ -926,6 +983,7 @@ pub(crate) fn register(
             mounts,
             "fs_unlink",
             move |mount_idx: i32, path: String| -> hyperlight_host::Result<i32> {
+                let _replaced = Replaced::new(&mounts, mount_idx, &path);
                 Ok(status(
                     mounts
                         .writable(mount_idx)
@@ -947,12 +1005,40 @@ pub(crate) fn register(
             mounts,
             "fs_truncate",
             move |mount_idx: i32, path: String, length: u64| -> hyperlight_host::Result<i32> {
-                Ok(status(
+                // A guest that has the file mapped must not read past its
+                // new end, and a page there is gone the moment the backend
+                // cuts the file, which may be while the guest runs (a
+                // backend that takes its time).  So the sizes it reads by
+                // come down first, and are set right once the cut is made.
+                // A call the guest gives up on (a signal) is dropped
+                // where it waits, and the backend may make the cut all
+                // the same, later (a blocking job cannot be stopped): the
+                // sizes then stay under its length for good.
+                struct Cut<'a>(&'a FileMaps, Option<u64>);
+                impl Drop for Cut<'_> {
+                    fn drop(&mut self) {
+                        self.0.sized(self.1);
+                    }
+                }
+                let mut cut = mounts.maps.as_deref().map(|maps| {
+                    maps.shrinking(length);
+                    Cut(maps, Some(length))
+                });
+                let truncated = status(
                     mounts
                         .writable(mount_idx)
                         .map(|b| async move { b.truncate(&path, length).await }),
                 )
-                .await)
+                .await;
+                // EAGAIN: the backend was not done when asked at once (a
+                // caller that cannot wait), and may yet make the cut.
+                if truncated != -errno::EAGAIN
+                    && let Some(cut) = &mut cut
+                {
+                    cut.1 = None;
+                }
+                drop(cut);
+                Ok(truncated)
             },
         );
     }
@@ -1040,6 +1126,13 @@ pub(crate) fn register(
             mounts,
             "fs_rename",
             move |mount_idx: i32, from: String, to: String| -> hyperlight_host::Result<i32> {
+                // The file at `to` is replaced, and the one at `from` is
+                // no longer where a node of another mount, or of a
+                // renamed directory's inside, says it is.
+                let _replaced = (
+                    Replaced::new(&mounts, mount_idx, &to),
+                    Replaced::new(&mounts, mount_idx, &from),
+                );
                 Ok(status(
                     mounts
                         .writable(mount_idx)
@@ -1194,7 +1287,173 @@ pub(crate) fn register(
         );
     }
 
+    // ── fs_map, fs_unmap, fs_map_refresh ────────────────────────
+    //
+    // A file's pages mapped into the guest, for it to read without a
+    // call (see `hostfs_map`).  Always answered at once, on any mount:
+    // nothing here waits, and the guest must hear before it goes on.
+    //
+    // fs_map returns Vec<u8>:
+    //   [0..4]   i32  status (0 or -errno)
+    //   [4..8]   u32  slot: the mapping's name, and its record's index
+    //   [8..16]  u64  guest-physical address of the window
+    //   [16..24] u64  length of the control area at the window's start
+    //   [24..32] u64  offset of the file's first byte in the window
+    //   [32..40] u64  bytes of the window set aside for the file
+    //
+    // ENOSYS: this mount's files are not mapped.  EAGAIN: not now (the
+    // sandbox does not have the window yet).  Anything else: not this file.
+    {
+        let mounts = mounts.clone();
+        let prof = profile.clone();
+        target.register_host_function(
+            "fs_map",
+            move |mount_idx: i32, path: String| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("fs_map");
+                let (Some(maps), Some(file)) = (
+                    mounts.maps.as_ref().filter(|maps| !maps.failed()),
+                    map_source(&mounts, mount_idx, &path),
+                ) else {
+                    return Ok(status_vec(errno::ENOSYS));
+                };
+                let file = match file {
+                    Ok(Some(file)) => file,
+                    Ok(None) => return Ok(status_vec(errno::EOPNOTSUPP)),
+                    // EAGAIN is this function's word for "the sandbox
+                    // does not have the window yet", not a backend's.
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(status_vec(errno::EOPNOTSUPP));
+                    }
+                    Err(e) => return Ok(errno_vec(e)),
+                };
+                Ok(match maps.map(mount_idx, path, file) {
+                    Ok(m) => {
+                        let mut buf = Vec::with_capacity(MAP_LEN);
+                        buf.extend(0i32.to_le_bytes());
+                        buf.extend(m.slot.to_le_bytes());
+                        buf.extend(crate::hostfs_map::WINDOW_GPA.to_le_bytes());
+                        buf.extend(m.ctl_len.to_le_bytes());
+                        buf.extend(m.off.to_le_bytes());
+                        buf.extend(m.reserve.to_le_bytes());
+                        debug_assert_eq!(buf.len(), MAP_LEN);
+                        buf
+                    }
+                    Err(code) => status_vec(code),
+                })
+            },
+        )?;
+    }
+    {
+        let mounts = mounts.clone();
+        let prof = profile.clone();
+        target.register_host_function(
+            "fs_unmap",
+            move |slot: i32| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("fs_unmap");
+                Ok(match &mounts.maps {
+                    Some(maps) if maps.unmap(slot) => 0,
+                    _ => -errno::EINVAL,
+                })
+            },
+        )?;
+    }
+    // The size of the file in `slot`, recorded again, if `path` still
+    // names that file: ESTALE if it names another now (or none).
+    {
+        let mounts = mounts.clone();
+        let prof = profile.clone();
+        target.register_host_function(
+            "fs_map_refresh",
+            move |mount_idx: i32, path: String, slot: i32| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("fs_map_refresh");
+                let (Some(maps), Some(file)) =
+                    (&mounts.maps, map_source(&mounts, mount_idx, &path))
+                else {
+                    return Ok(-errno::ENOSYS);
+                };
+                let file = file.ok().flatten();
+                Ok(match maps.refresh(slot, file.as_ref()) {
+                    Ok(()) => 0,
+                    Err(code) => -code,
+                })
+            },
+        )?;
+    }
+
     Ok(Arc::new(batch))
+}
+
+/// The length of a successful `fs_map` reply.
+const MAP_LEN: usize = 40;
+
+/// A file the guest is replacing, removing or moving (the paths of a
+/// rename, an unlink): mappings of it serve nothing from before the
+/// operation starts, and again from when it ends or is given up, until the
+/// guest has asked whether each one's path still names the file
+/// (`fs_map_refresh`).  Both ends, because a backend that takes its time
+/// may act anywhere between, and a file may be mapped meanwhile.
+struct Replaced<'a> {
+    maps: &'a FileMaps,
+    /// The file, or `None` when it could not be told, or is a directory
+    /// (the files under it move with it): every mapping then.
+    file: Option<std::fs::File>,
+}
+
+impl<'a> Replaced<'a> {
+    /// `None` when no file that is or may get mapped is at `path`.  The
+    /// mount need not be one that maps: the same directory may be mounted
+    /// twice.
+    fn new(mounts: &'a Mounts, idx: i32, path: &str) -> Option<Self> {
+        let maps = mounts.maps.as_deref()?;
+        // Asked at once, the operation is over before the guest runs
+        // again: nothing can be mapped meanwhile.
+        if mounts.immediate && maps.live() == 0 {
+            return None;
+        }
+        let file = match backend_file(mounts, idx, path)? {
+            Ok(Some(file)) => match file.metadata() {
+                Ok(m) if m.is_dir() => None,
+                _ => Some(file),
+            },
+            Ok(None) => return None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            // A file that cannot be opened now: it may be a mapped one.
+            Err(_) => None,
+        };
+        maps.replacing(file.as_ref());
+        Some(Self { maps, file })
+    }
+}
+
+impl Drop for Replaced<'_> {
+    fn drop(&mut self) {
+        self.maps.replacing(self.file.as_ref());
+    }
+}
+
+/// The host file behind `path` of mount `idx`, as its backend gives it;
+/// `None` for a mount whose files are not mapped.  A backend that panics
+/// has no file to give.
+fn map_source(mounts: &Mounts, idx: i32, path: &str) -> Option<io::Result<Option<std::fs::File>>> {
+    let i = usize::try_from(idx).ok()?;
+    if !mounts.mapped.get(i).copied()? {
+        return None;
+    }
+    backend_file(mounts, idx, path)
+}
+
+/// The host file behind `path` of mount `idx`, whether or not the mount
+/// maps its files; `None` for no such mount.
+fn backend_file(
+    mounts: &Mounts,
+    idx: i32,
+    path: &str,
+) -> Option<io::Result<Option<std::fs::File>>> {
+    let backend = &mounts.entries.get(usize::try_from(idx).ok()?)?.0.immediate;
+    Some(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.map_file(path)))
+            .unwrap_or_else(|_| Err(io::Error::other("the mount's backend panicked"))),
+    )
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
