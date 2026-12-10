@@ -1,6 +1,6 @@
-#syntax=harbor.nbfc.io/nubificus/bunny:latest@sha256:5c65c1e8a31692ab49a84ac784bbe3737c819239548cd2e4db086262bdf31a36
+#syntax=harbor.nbfc.io/nubificus/bunny:latest@sha256:4a4f73ec2f4f64e0c11d7eddf77835ea71e09d4d334c20a42bcdb8cffbec75f6
 #
-# The frontend is bunny build 6c2f6bc, pinned by its multi-arch index:
+# The frontend is bunny build d672952, pinned by its multi-arch index:
 # "latest" is the only tag that names one, and the digest decides.
 #
 # Package a hyperlight-unikraft guest (kernel + rootfs CPIO) as an OCI image
