@@ -4,6 +4,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- A `map` mount option (`--mount HOST:GUEST:map`, `Mount::mapped(true)`): the guest maps the files it reads again and again in small pieces into its memory and reads them without a host call. On a database read benchmark the aggregate query went from 74 ms to 35 ms (native: 31 ms). Off by default, because a file truncated from outside the sandbox while it is mapped ends the sandbox; Linux x86-64 on KVM only, elsewhere the mount works as without it. See [docs/fs.md](docs/fs.md#mapped-files).
+
 ## [v0.22.0]
 
 ### Added
