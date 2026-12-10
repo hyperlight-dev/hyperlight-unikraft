@@ -125,8 +125,9 @@ struct SaveArgs {
     output: PathBuf,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro][:map] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `map` lets the guest map the files it reads often (see docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro][:map]")]
     mounts: Vec<String>,
 
     /// Enable host networking with no policy (all destinations allowed).
@@ -195,8 +196,9 @@ struct SnapshotRunArgs {
     profile: bool,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro][:map] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `map` lets the guest map the files it reads often (see docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro][:map]")]
     mounts: Vec<String>,
 
     /// Enable host networking with no policy (all destinations allowed).
@@ -266,8 +268,9 @@ struct BenchColdArgs {
     samples: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro][:map] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `map` lets the guest map the files it reads often (see docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro][:map]")]
     mounts: Vec<String>,
 }
 
@@ -285,8 +288,9 @@ struct BenchSnapArgs {
     samples: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro][:map] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `map` lets the guest map the files it reads often (see docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro][:map]")]
     mounts: Vec<String>,
 }
 
@@ -308,8 +312,9 @@ struct BenchParallelArgs {
     iterations: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro][:map] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `map` lets the guest map the files it reads often (see docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro][:map]")]
     mounts: Vec<String>,
 }
 
@@ -327,17 +332,18 @@ fn parse_envs(raw: &[String]) -> Result<Vec<(&str, &str)>, String> {
         .collect()
 }
 
-/// Parse `--mount HOST:GUEST[:ro]` strings.  An entry with no `:` is an
+/// Parse `--mount HOST:GUEST[:ro][:map]` strings.  An entry with no `:` is an
 /// error rather than a mount silently left out.
 fn parse_mounts(raw: &[String]) -> Result<Vec<Mount>, String> {
     raw.iter()
         .map(|m| {
-            parse_mount(m).ok_or_else(|| format!("invalid --mount {m:?}: expected HOST:GUEST[:ro]"))
+            parse_mount(m)
+                .ok_or_else(|| format!("invalid --mount {m:?}: expected HOST:GUEST[:ro][:map]"))
         })
         .collect()
 }
 
-/// One `HOST:GUEST[:ro]` entry, or `None` if it has no `:` to split on.
+/// One `HOST:GUEST[:ro][:map]` entry, or `None` if it has no `:` to split on.
 fn parse_mount(m: &str) -> Option<Mount> {
     // On Windows, "C:\foo:/mnt" would split wrong at the drive
     // letter colon.  Detect "X:\" prefix and split after it.
@@ -353,15 +359,24 @@ fn parse_mount(m: &str) -> Option<Mount> {
     } else {
         m.split_once(':')?
     };
-    let (guest, readonly) = match rest.rsplit_once(':') {
-        Some((g, "ro")) => (g, true),
-        _ => (rest, false),
-    };
-    Some(if readonly {
-        Mount::ro(host, guest)
-    } else {
-        Mount::rw(host, guest)
-    })
+    // Options after the guest path, in any order: `ro`, and `map` to let
+    // the guest map the mount's files (`Mount::mapped`).
+    let (mut guest, mut readonly, mut mapped) = (rest, false, false);
+    loop {
+        match guest.rsplit_once(':') {
+            Some((g, "ro")) if !readonly => (guest, readonly) = (g, true),
+            Some((g, "map")) if !mapped => (guest, mapped) = (g, true),
+            _ => break,
+        }
+    }
+    Some(
+        if readonly {
+            Mount::ro(host, guest)
+        } else {
+            Mount::rw(host, guest)
+        }
+        .mapped(mapped),
+    )
 }
 
 /// A `--port` value: one port, an inclusive range `LOW-HIGH`, or `all`,
@@ -1372,6 +1387,33 @@ mod tests {
         assert_eq!(mounts[0].host_path, PathBuf::from("/tmp/share"));
         assert_eq!(mounts[0].guest_path, "/mnt/host");
         assert!(!mounts[0].readonly);
+    }
+
+    #[test]
+    fn parse_mapped_mounts() {
+        let mounts = parse_mounts(&[
+            "/d:/mnt/a:map".into(),
+            "/d:/mnt/b:ro:map".into(),
+            "/d:/mnt/c:map:ro".into(),
+            "/d:/mnt/d:ro".into(),
+            "/d:/mnt/e:map:map".into(),
+        ])
+        .unwrap();
+        let seen: Vec<_> = mounts
+            .iter()
+            .map(|m| (m.guest_path.as_str(), m.readonly, m.mapped))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("/mnt/a", false, true),
+                ("/mnt/b", true, true),
+                ("/mnt/c", true, true),
+                ("/mnt/d", true, false),
+                // An option is taken once: the rest is the path.
+                ("/mnt/e:map", false, true),
+            ]
+        );
     }
 
     #[test]

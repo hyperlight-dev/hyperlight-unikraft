@@ -85,7 +85,7 @@ pub struct Run {
     /// leaves; without it, the size the runtime image is tested with (see
     /// [`Manifest::tested_scratch_mb`]).
     pub scratch_mb: Option<ScratchArg>,
-    /// `HOST:GUEST[:ro]` entries; a relative host path is relative to the
+    /// `HOST:GUEST[:ro][:map]` entries; a relative host path is relative to the
     /// manifest.
     #[serde(default)]
     pub mounts: Vec<String>,
