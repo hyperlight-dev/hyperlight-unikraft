@@ -18,7 +18,7 @@ Writes go to ramfs (pure guest memory — no host calls, no disk I/O). Data is e
 
 ### Usage
 
-Mount a host directory with `--mount`.  The format is `HOST_PATH:GUEST_PATH[:ro]` — the host path comes first, the guest mount point second (same as `docker -v`):
+Mount a host directory with `--mount`.  The format is `HOST_PATH:GUEST_PATH[:ro][:map]` — the host path comes first, the guest mount point second (same as `docker -v`):
 
 ```sh
 # Read-write: host /tmp/share appears at /mnt/host in the guest
@@ -95,6 +95,21 @@ Limits of the protocol as it stands.  A directory listing is one host call, so a
 ### Read-only mounts
 
 Passing `:ro` sets `MNT_RDONLY` on the VFS mount.  The kernel rejects writes at the VFS layer (returns `EROFS`) before they reach hostfs. The host side also enforces read-only as defense-in-depth.
+
+### Mapped files
+
+A read of a file on a host mount is a host call: a VM exit, the host's read, and a copy into the guest. A program that reads the same files again and again in small pieces (a database reading 8 KiB blocks) pays that for every piece. A mount made with `:map` (`Mount::mapped(true)`) lets the guest map such files instead: the host maps the file's pages, read-only and straight from its page cache, into a window of guest-physical addresses kept for this, and the guest then serves reads by copying from those pages, with no VM exit.
+
+```sh
+hluk run --initrd rootfs.cpio --mount /srv/data:/data:map app
+```
+
+- **What is mapped.** A regular file, once the guest has made a few small reads of it (8 KiB or less each). Larger reads keep going to the host, which is faster for them: the first touch of a mapped page costs a page fault in the hypervisor. A file is unmapped when the guest closes its last descriptor. Up to 256 files and 16 GiB of file (with room to grow) are mapped at a time; past that, files are read through the host as before. Each mapped file keeps one descriptor open in the host process. Writes always go through the host.
+- **What the guest reads.** What the file holds. The mapping is the host's page cache, so a write by this guest, by the host, or by another process is there as soon as it is made. A file that grows is noticed: the guest never reads mapped bytes past the size the host last told it, asks the host for anything beyond, and is told the new size when the host has more. When the guest itself replaces or removes a file it has open (a rename over it, an unlink), its reads go where the path leads, as they do unmapped. A path the *host* renames another file over is checked when the guest opens it again.
+- **The one restriction.** Nothing but this sandbox may make a mapped file shorter while the guest has it open. A truncate by the guest is safe (the host lowers the size the guest goes by before it runs). A truncate from outside is not: the guest can touch a page the file no longer has, and the sandbox then ends with an error (the host process is not harmed). This is why mapping is off unless asked for: use it for directories that, while the sandbox runs, are left alone, appended to, or changed by replacing files (rename over the old one).
+- **Snapshots.** A snapshot holds no mapped file: the guest gives its mappings up before one is taken, and maps again afterwards, as does a sandbox restored from the snapshot. A snapshot is therefore no larger for it, and never holds file contents the guest did not copy.
+- **Where it works.** Linux x86-64 hosts on KVM. Elsewhere (Windows, macOS, arm64, MSHV) the option is accepted and the mount works as without it. A sandbox with a mapped mount pays about 0.1 ms more to boot, snapshot or restore, for the window, and two snapshots taken with nothing run between them are two captures (Hyperlight otherwise hands back the first); one without pays nothing.
+- **Backends.** A backend mount is mapped only if its backend implements `FsBackend::map_file`, which names the host file behind a path; the default answers that there is none.
 
 ### Backends
 

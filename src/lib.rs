@@ -55,6 +55,7 @@ mod errno;
 pub mod fuzzing;
 mod hostconsole;
 mod hostfs;
+mod hostfs_map;
 mod hostnet;
 pub mod net_policy;
 mod profile;
@@ -966,6 +967,8 @@ pub struct Mount {
     /// Mount read-only (`true` → `MNT_RDONLY`, writes return `EROFS`).
     pub readonly: bool,
     backend: Option<Arc<dyn FsBackend>>,
+    /// Let the guest map the mount's files ([`mapped`](Self::mapped)).
+    pub mapped: bool,
 }
 
 impl std::fmt::Debug for Mount {
@@ -975,6 +978,7 @@ impl std::fmt::Debug for Mount {
             .field("host_path", &self.host_path)
             .field("readonly", &self.readonly)
             .field("backend", &self.backend.is_some())
+            .field("mapped", &self.mapped)
             .finish()
     }
 }
@@ -990,6 +994,7 @@ impl Mount {
             host_path: host_path.into(),
             readonly: false,
             backend: None,
+            mapped: false,
         }
     }
 
@@ -1034,7 +1039,33 @@ impl Mount {
             host_path: PathBuf::new(),
             readonly,
             backend: Some(backend),
+            mapped: false,
         }
+    }
+
+    /// Let the guest map this mount's files instead of reading them
+    /// through the host: a file the guest reads again and again is mapped
+    /// from the host's page cache, read-only, and a read of it is then a
+    /// copy inside the guest, with no VM exit.  Off by default.
+    ///
+    /// What the guest reads stays what the file holds: a write, by this
+    /// guest or by anything else, is in the mapping as it is made, and a
+    /// file that grows is noticed.  **The one thing that must not happen
+    /// is something other than this sandbox making a file shorter** (a
+    /// truncate, or a rewrite in place that starts with one) while the
+    /// guest has it open: the guest may then read a page the file no
+    /// longer has, and is ended with an error.  Turn this on for
+    /// directories the host leaves alone, or only appends to, or changes
+    /// by replacing files (a rename over the old one), while the sandbox
+    /// runs.  See `docs/fs.md`.
+    ///
+    /// Has an effect on Linux x86-64 hosts under KVM; elsewhere the mount
+    /// works as without it.  A [`backend`](Self::backend) mount also needs
+    /// its backend to say which host file holds a path
+    /// ([`FsBackend::map_file`]).
+    pub fn mapped(mut self, on: bool) -> Self {
+        self.mapped = on;
+        self
     }
 }
 
@@ -1339,6 +1370,9 @@ impl Default for Console {
 /// methods ([`set_env_vars`](Self::set_env_vars), [`take_stderr`](Self::take_stderr),
 /// [`drain_output`](Self::drain_output)).
 pub(crate) struct GuestConfig {
+    /// The files mapped into the guest, for a sandbox with a mount made
+    /// with [`Mount::mapped`] on a host that can map files.
+    file_maps: Option<Arc<hostfs_map::FileMaps>>,
     cmdline: String,
     /// The guest's memory in bytes; `None` for a guest restored from a
     /// snapshot that did not record its size, which the snapshot's own
@@ -1406,6 +1440,15 @@ impl GuestConfig {
         let net = network.map(|policy| {
             Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
         });
+        // A window for mapped files, only for a sandbox with a mount that
+        // maps its files: it is a memory region more to set up at boot and
+        // again after every snapshot and restore.
+        let file_maps = mounts
+            .iter()
+            .any(|m| m.mapped)
+            .then(hostfs_map::FileMaps::new)
+            .flatten()
+            .map(Arc::new);
         Self {
             cmdline,
             scratch_size,
@@ -1421,6 +1464,7 @@ impl GuestConfig {
             host_functions: HostFunctionTable::default(),
             async_inbox: Arc::default(),
             batch_filesystem: Mutex::default(),
+            file_maps,
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -1438,6 +1482,33 @@ impl GuestConfig {
     fn with_console(mut self, console: Console) -> Self {
         self.console = Arc::new(console);
         self
+    }
+
+    /// Give `sandbox` the window files are mapped in, as a memory region.
+    /// After the boot, and again after every snapshot and restore, which
+    /// take a sandbox's added regions away.  Until it has the window, the
+    /// guest's requests to map a file are put off (`EAGAIN`).
+    fn attach_file_window(&self, sandbox: &mut Sandbox) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(maps) = &self.file_maps {
+            let region = maps.region();
+            // SAFETY: the region is address space the `FileMaps` owns and
+            // keeps mapped for as long as it lives, and this config, which
+            // holds it, is dropped after the sandbox.  The memory behind it
+            // does change while the sandbox has it (files are mapped in and
+            // out, and written by the host): it is not sandbox state, a
+            // snapshot holds none of it (`AppSandbox::drop_file_maps`), and
+            // the guest reads it as it would the files.
+            let attached = self.profile.time("file window: map region", || unsafe {
+                sandbox.map_region(&region)
+            });
+            if let Err(error) = &attached {
+                tracing::warn!(%error, "hostfs: the sandbox did not take the file window");
+            }
+            maps.set_registered(attached.is_ok());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let _ = sandbox;
     }
 
     /// How much scratch memory to give the paging frame allocator (75%).
@@ -1842,7 +1913,13 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        let filesystem = hostfs::register(
+            target,
+            &self.mounts,
+            &self.profile,
+            &self.async_inbox,
+            self.file_maps.as_ref(),
+        )?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -2285,7 +2362,14 @@ fn fstab_entries(mounts: &[Mount]) -> Result<String> {
         // makes its calls for the mount without parking the calling thread
         // (hostfs_call_int() in the kernel says what parking would risk).
         // A backend may take its time: its mount's calls park.
-        let opts = if m.backend.is_none() { "immediate" } else { "" };
+        // "map": the guest may ask for this mount's files to be mapped
+        // (`Mount::mapped`), where this host can map files at all.
+        let opts = match (m.backend.is_none(), m.mapped && hostfs_map::supported()) {
+            (true, false) => "immediate",
+            (true, true) => "immediate,map",
+            (false, false) => "",
+            (false, true) => "map",
+        };
         // Without trailing slashes, as the kernel keeps a mount point:
         // one with them would not match its own mount on a restore.
         let path = match m.guest_path.trim_end_matches('/') {
@@ -2916,7 +3000,7 @@ impl SandboxBuilder {
         if let (Some(rc), Some(policy)) = (&resolv_conf, &network) {
             policy.exempt_resolvers(net_policy::resolv_conf_nameservers(rc));
         }
-        let (sandbox, cfg) = match snapshot {
+        let (mut sandbox, cfg) = match snapshot {
             Some(snapshot) => {
                 let started = Instant::now();
                 let (sandbox, cfg) = restore_snapshot(
@@ -3021,6 +3105,7 @@ impl SandboxBuilder {
         // The earliest the handle exists.  No guest code has run in a
         // restored sandbox yet, and its resume entry below is the first; a
         // fresh guest booted inside evolve, and boot enters it no more.
+        cfg.attach_file_window(&mut sandbox);
         if let Some(f) = on_interrupt_handle {
             // Never poisoned: never locked.
             let f = f.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -3581,9 +3666,37 @@ impl AppSandbox {
     /// This does not undo external effects or make arbitrary retries safe.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
+        self.drop_file_maps()?;
         let snapshot = self.sandbox.snapshot()?;
+        self.config.attach_file_window(&mut self.sandbox);
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    /// Have the guest give up every file it has mapped, ahead of a
+    /// snapshot.  A snapshot keeps a copy of each page the guest has
+    /// mapped, from an added region too, and then takes the region away:
+    /// mapped files left in place would be copied into the snapshot as
+    /// they are now, and the guest (this one, which carries on from the
+    /// snapshot, and every one restored from it) would go on reading those
+    /// copies whatever the files then held.  The guest maps a file again
+    /// when it next reads it.
+    ///
+    /// One guest entry that runs no guest thread, and only when the guest
+    /// asked for a mapping since the last one.
+    fn drop_file_maps(&mut self) -> Result<()> {
+        let Some(maps) = &self.config.file_maps else {
+            return Ok(());
+        };
+        if !maps.used() {
+            return Ok(());
+        }
+        let sandbox = &mut self.sandbox;
+        self.config.profile.entry("hostfs_unmap", || {
+            sandbox.call::<Vec<u8>>("hostfs_unmap", ())
+        })?;
+        maps.reset();
+        Ok(())
     }
 
     fn check_snapshot(&self) -> Result<()> {
@@ -3634,7 +3747,9 @@ impl AppSandbox {
     pub fn snapshot_with_scratch_mb(&mut self, mb: usize) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
+        self.drop_file_maps()?;
         let snapshot = self.sandbox.snapshot_with_options(&options)?;
+        self.config.attach_file_window(&mut self.sandbox);
         // The sandbox continues from the capture, on its scratch size.
         self.config.scratch_size = Some(mb_to_bytes(mb));
         self.mark_clean()?;
@@ -3673,6 +3788,12 @@ impl AppSandbox {
         self.config
             .profile
             .time("restore: hyperlight", || sandbox.restore(snapshot))?;
+        // The restored guest has no file mapped, and the restore took the
+        // window from the sandbox.
+        if let Some(maps) = &self.config.file_maps {
+            maps.reset();
+        }
+        self.config.attach_file_window(&mut self.sandbox);
         // The sandbox takes the snapshot's scratch size, which can differ
         // from its own: known where the snapshot recorded it, unknown
         // where it did not.
@@ -4550,6 +4671,15 @@ mod tests {
             fstab_entries(&mounts).unwrap(),
             "0:/mnt/a:hostfs:0x1:immediate:mkmp 1:/mnt/b:hostfs:0x0::mkmp"
         );
+        // A mount that maps says so where the host can map files, and
+        // only there: elsewhere the guest is not told to ask.
+        let mounts = mounts.map(|m| m.mapped(true));
+        let expected = if hostfs_map::supported() {
+            "0:/mnt/a:hostfs:0x1:immediate,map:mkmp 1:/mnt/b:hostfs:0x0:map:mkmp"
+        } else {
+            "0:/mnt/a:hostfs:0x1:immediate:mkmp 1:/mnt/b:hostfs:0x0::mkmp"
+        };
+        assert_eq!(fstab_entries(&mounts).unwrap(), expected);
     }
 
     #[test]

@@ -85,7 +85,7 @@ script = "main.py"                  # at most one of: script (a host file the dr
 # guest_exec = "/app/hello.py"      #   guest_exec (a file already in the rootfs, plus args);
 # entry = "/app/server"             # the guest's entry point when the rootfs has no driver
 # scratch_mb = 512                  # guest memory in MiB, or "max"; default: see Memory below
-mounts = ["./data:/mnt/data:ro"]    # HOST:GUEST[:ro]; a relative host path is relative to the manifest
+mounts = ["./data:/mnt/data:ro"]    # HOST:GUEST[:ro][:map]; a relative host path is relative to the manifest
 env = { GREETING = "hi" }
 warm = true                         # snapshot the booted guest; restore it on later runs
 warm_exec = "import flask"          # run by the driver before that snapshot, so what it loads is in it
