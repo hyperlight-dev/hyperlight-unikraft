@@ -22,6 +22,47 @@
 //! Driving methods are async and require Tokio's time and I/O drivers.
 //! There is no separate blocking driver. Boot, submission, snapshots and
 //! restore remain synchronous and may enqueue work for the next async step.
+//!
+//! The opt-in `command` feature exposes executable process-tree handles and
+//! command snapshots and enables their host protocol support. The embedded
+//! kernel supports commands regardless of the crate's enabled features.
+
+#![cfg_attr(
+    not(feature = "command"),
+    doc = r#"
+Without the `command` feature, the command module and snapshot exports are absent:
+
+```compile_fail
+use hyperlight_unikraft::command::CommandSandbox;
+```
+
+```compile_fail
+use hyperlight_unikraft::CommandSandboxBuilder;
+```
+
+```compile_fail
+use hyperlight_unikraft::load_command_snapshot;
+```
+
+```compile_fail
+use hyperlight_unikraft::save_command_snapshot;
+```
+
+Command builder entry points also require the feature:
+
+```compile_fail
+hyperlight_unikraft::SandboxBuilder::from_initrd("rootfs.cpio").boot_commands();
+```
+
+```compile_fail
+let restore = hyperlight_unikraft::SandboxBuilder::from_command_snapshot;
+```
+
+```compile_fail
+hyperlight_unikraft::SandboxBuilder::from_command_snapshot_dir("snapshot");
+```
+"#
+)]
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -47,6 +88,8 @@ use tracing::{debug, info};
 mod async_batch;
 mod async_calls;
 mod cgroup;
+#[cfg(feature = "command")]
+pub mod command;
 #[cfg(feature = "cpio")]
 pub mod cpio;
 mod errno;
@@ -58,9 +101,15 @@ mod hostfs;
 mod hostnet;
 pub mod net_policy;
 mod profile;
+mod snapshot_oci;
 mod timer;
 
+const COMMAND_SNAPSHOT_METADATA: &str = "hluk.commands";
+const COMMAND_HOST_METADATA: &str = "hluk.command-host";
+
 pub use cgroup::{CONTAINER_SCRATCH_HEADROOM_MB, cgroup_memory_limit_mb, scratch_mb_within};
+#[cfg(feature = "command")]
+pub use command::snapshot::{load_command_snapshot, save_command_snapshot};
 pub use hostfs::{DirEntry, FileStat, FsBackend, FsFuture, S_IFDIR, S_IFMT, S_IFREG};
 pub use net_policy::{
     AllowList, BlockList, Destination, Filter, ListenPorts, NetworkFilter, NetworkPolicy,
@@ -674,7 +723,7 @@ pub const SNAPSHOT_KEY: &str = env!("HLUK_SNAPSHOT_KEY");
 
 /// The name a snapshot is saved under in its directory: this release and
 /// its [`SNAPSHOT_KEY`], `<release>-<key>`.  A load matches the key
-/// ([`load_snapshot`]); the release is for the message when none does.
+/// ([`load_snapshot`]), preferring this release when several tags match.
 /// (Both must stay valid in an OCI tag: no `+build` metadata; the unit
 /// test below keeps that honest.)
 fn snapshot_tag() -> OciTag {
@@ -734,6 +783,8 @@ pub fn snapshot_scratch_mb(snapshot: &Snapshot) -> Option<usize> {
 /// (a guest restored from a snapshot that recorded nothing) records
 /// nothing rather than a guess.
 fn record_scratch_mb(snapshot: Arc<Snapshot>, scratch_mb: Option<usize>) -> Result<Arc<Snapshot>> {
+    #[cfg(feature = "command")]
+    let snapshot = snapshot.with_metadata(COMMAND_HOST_METADATA, &true)?;
     let Some(scratch_mb) = scratch_mb else {
         return Ok(snapshot);
     };
@@ -748,8 +799,8 @@ fn record_scratch_mb(snapshot: Arc<Snapshot>, scratch_mb: Option<usize>) -> Resu
 /// to `dir` as an OCI image layout, named by this release and its
 /// [`SNAPSHOT_KEY`].  Another process, or a later run of this one, reads
 /// it back with [`load_snapshot`], [`SandboxBuilder::from_snapshot_dir`]
-/// or [`AppSandbox::restore_from`]; any build with the same key can, since
-/// the key is the kernel and the host contract a snapshot depends on.
+/// or [`AppSandbox::restore_from`]. The restoring build needs the same key
+/// and any host features registered when the snapshot was captured.
 /// [`AppSandbox::snapshot_to`] does both steps in one.
 pub fn save_snapshot(snapshot: &Snapshot, dir: impl AsRef<Path>) -> Result<()> {
     let digest = snapshot.save(dir.as_ref(), &snapshot_tag())?;
@@ -761,17 +812,67 @@ pub fn save_snapshot(snapshot: &Snapshot, dir: impl AsRef<Path>) -> Result<()> {
 /// ([`SandboxBuilder::from_snapshot`]) or restore ([`AppSandbox::restore`])
 /// any number of guests from one load.  The snapshot must have been saved
 /// with this build's [`SNAPSHOT_KEY`]; see [`save_snapshot`].
+/// Command snapshots are rejected; enable the `command` feature and use
+/// `load_command_snapshot` for those.
 pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
-    let dir = dir.as_ref();
-    // The index names every save by release and key.  Load the one with
-    // this build's key, whichever release saved it; otherwise say which
+    let snapshot = load_snapshot_image(dir.as_ref())?;
+    if snapshot
+        .metadata::<serde_json::Value>(COMMAND_SNAPSHOT_METADATA)?
+        .is_some()
+    {
+        return Err(hyperlight_host::new_error!(
+            "this is a command snapshot; use load_command_snapshot"
+        )
+        .into());
+    }
+    Ok(snapshot)
+}
+
+fn load_snapshot_image(dir: &Path) -> Result<Arc<Snapshot>> {
+    let tag = snapshot_reference(dir)?;
+    if snapshot_oci::is_command(dir, tag.as_str())? {
+        let guidance = if cfg!(feature = "command") {
+            "this is a command snapshot; use load_command_snapshot"
+        } else {
+            "restoring this snapshot requires the command feature"
+        };
+        return Err(hyperlight_host::new_error!("{}", guidance).into());
+    }
+    let snapshot = Arc::new(Snapshot::load(dir, tag)?);
+    #[cfg(not(feature = "command"))]
+    check_snapshot_features(&snapshot)?;
+    Ok(snapshot)
+}
+
+#[cfg(not(feature = "command"))]
+fn check_snapshot_features(snapshot: &Snapshot) -> Result<()> {
+    if snapshot
+        .metadata::<serde_json::Value>(COMMAND_SNAPSHOT_METADATA)?
+        .is_some()
+        || snapshot.metadata::<bool>(COMMAND_HOST_METADATA)? == Some(true)
+    {
+        return Err(hyperlight_host::new_error!(
+            "restoring this snapshot requires the command feature"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn snapshot_reference(dir: &Path) -> Result<OciTag> {
+    // Prefer this release's save, then another release with this build's
+    // key; otherwise say which
     // releases did, and what to do.  With no index to read, the layout
     // code reports that.
+    let current = snapshot_tag();
     let tag = match snapshot_tags(dir) {
         Some(tags) => match tags
             .iter()
-            .find(|t| snapshot_tag_key(t) == Some(SNAPSHOT_KEY))
-        {
+            .find(|t| t.as_str() == current.as_str())
+            .or_else(|| {
+                tags.iter()
+                    .find(|t| snapshot_tag_key(t) == Some(SNAPSHOT_KEY))
+            }) {
             Some(tag) => tag.parse::<OciTag>().map_err(|e| {
                 Error::Hyperlight(hyperlight_host::new_error!("snapshot tag {:?}: {}", tag, e))
             })?,
@@ -790,9 +891,9 @@ pub fn load_snapshot(dir: impl AsRef<Path>) -> Result<Arc<Snapshot>> {
                 });
             }
         },
-        None => snapshot_tag(),
+        None => current,
     };
-    Ok(Arc::new(Snapshot::load(dir, tag)?))
+    Ok(tag)
 }
 
 /// The tags of the OCI index in `dir`, one per save.  `None` when there
@@ -1188,7 +1289,6 @@ impl Capture {
 /// and what they keep of it for the embedder ([`SandboxBuilder::output_limit`],
 /// [`SandboxBuilder::echo_output`]).
 struct Console {
-    pending: hostconsole::OutputQueue,
     /// Bytes each capture keeps between drains.
     limit: usize,
     /// Whether the output also goes to this process's stdout and stderr.
@@ -1215,7 +1315,6 @@ struct Console {
 impl Console {
     fn new(limit: usize, echo: bool, terminal: bool) -> Self {
         Self {
-            pending: hostconsole::OutputQueue::default(),
             limit,
             echo,
             terminal: terminal.into(),
@@ -1316,7 +1415,6 @@ impl Console {
     /// character the snapshot's own timeline left cut short is dropped too
     /// (its end, should the restored guest write it, reads as U+FFFD).
     fn forget(&self) {
-        self.pending.clear();
         for decoder in self.decoders.lock().unwrap().iter_mut() {
             decoder.partial.clear();
         }
@@ -1340,6 +1438,8 @@ impl Default for Console {
 /// [`drain_output`](Self::drain_output)).
 pub(crate) struct GuestConfig {
     cmdline: String,
+    #[cfg(feature = "command")]
+    boot_commands: bool,
     /// The guest's memory in bytes; `None` for a guest restored from a
     /// snapshot that did not record its size, which the snapshot's own
     /// layout sizes.
@@ -1371,6 +1471,8 @@ pub(crate) struct GuestConfig {
     async_inbox: Arc<Mutex<async_calls::Inbox>>,
     batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
     halt_failed: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "command")]
+    executions: Arc<command::execution::Executions>,
     /// What those events add up to.
     guest: Mutex<Guest>,
     /// Where this sandbox's time goes (off unless asked for).
@@ -1408,6 +1510,8 @@ impl GuestConfig {
         });
         Self {
             cmdline,
+            #[cfg(feature = "command")]
+            boot_commands: false,
             scratch_size,
             initrd_base,
             initrd_size,
@@ -1422,6 +1526,8 @@ impl GuestConfig {
             async_inbox: Arc::default(),
             batch_filesystem: Mutex::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "command")]
+            executions: Arc::default(),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
             env_version: std::sync::atomic::AtomicU64::new(next_env_version()),
@@ -1555,6 +1661,8 @@ impl GuestConfig {
     /// Both a boot and a snapshot restore register into a `HostFunctions`
     /// that the VM builder takes.
     pub fn register(&self, target: &mut impl Registerable) -> Result<()> {
+        #[cfg(feature = "command")]
+        self.executions.register(target)?;
         // Guest console output, uncolored (Hyperlight's own HostPrint wraps
         // it in green ANSI), and captured for programmatic access.
         self.register_write(target, Stream::Out)?;
@@ -1582,6 +1690,15 @@ impl GuestConfig {
                 Ok(cmdline.clone())
             },
         )?;
+
+        #[cfg(feature = "command")]
+        {
+            let boot_commands = self.boot_commands;
+            target.register_host_function(
+                "CommandBootMode",
+                move || -> hyperlight_host::Result<i32> { Ok(i32::from(boot_commands)) },
+            )?;
+        }
 
         // The mount table this host serves.  A restored guest makes its own
         // match on `resume`; a fresh guest boots with the same list from its
@@ -1769,17 +1886,30 @@ impl GuestConfig {
         let events = self.events.clone();
         let prof = self.profile.clone();
         let result = self.result.clone();
+        let report_yield = move |ns: u64,
+                                 flags: i32,
+                                 status: i32,
+                                 bytes: Vec<u8>|
+              -> hyperlight_host::Result<i32> {
+            let _profile = prof.host("Yield");
+            Self::record_yield(&events, &result, ns, flags, status, bytes)
+                .map_err(|error| HyperlightError::Error(error.to_string()))?;
+            Ok(0)
+        };
+        target.register_host_function("Yield", report_yield.clone())?;
+        #[cfg(feature = "command")]
+        let executions = self.executions.clone();
+        #[cfg(feature = "command")]
         target.register_host_function(
-            "Yield",
+            "CommandYield",
             move |ns: u64,
                   flags: i32,
                   status: i32,
-                  bytes: Vec<u8>|
+                  bytes: Vec<u8>,
+                  records: Vec<u8>|
                   -> hyperlight_host::Result<i32> {
-                let _profile = prof.host("Yield");
-                Self::record_yield(&events, &result, ns, flags, status, bytes)
-                    .map_err(|error| HyperlightError::Error(error.to_string()))?;
-                Ok(0)
+                executions.events(&records)?;
+                report_yield(ns, flags, status, bytes)
             },
         )?;
         let events = self.events.clone();
@@ -1821,15 +1951,24 @@ impl GuestConfig {
         // forwards a driver's HLCALL_IOC_HOSTCALL here as it is.
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
+        #[cfg(feature = "command")]
+        let executions = self.executions.clone();
         let prof = self.profile.clone();
         target.register_host_function(
             "HostCall",
             move |name: String, args: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("HostCall");
-                Ok(dispatch_host_call(&table, &inbox, &name, &args))
+                #[cfg(feature = "command")]
+                let execution = executions.current()?;
+                let inbox = &inbox;
+                #[cfg(feature = "command")]
+                let inbox = execution.as_ref().map_or(inbox, |e| &e.inbox);
+                Ok(dispatch_host_call(&table, inbox, &name, &args))
             },
         )?;
         let inbox = self.async_inbox.clone();
+        #[cfg(feature = "command")]
+        let executions = self.executions.clone();
         target.register_host_function(
             "AsyncHostCallInit",
             move |version: u64| -> hyperlight_host::Result<u64> {
@@ -1839,10 +1978,19 @@ impl GuestConfig {
                     ));
                 }
                 inbox.lock().unwrap().negotiated = true;
+                #[cfg(feature = "command")]
+                executions.negotiate(&inbox);
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        let filesystem = hostfs::register(
+            target,
+            &self.mounts,
+            &self.profile,
+            &self.async_inbox,
+            #[cfg(feature = "command")]
+            &self.executions,
+        )?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -1852,15 +2000,25 @@ impl GuestConfig {
             .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
         let prof = self.profile.clone();
         let console = self.console.clone();
+        #[cfg(feature = "command")]
+        let executions = self.executions.clone();
         target.register_host_function(
             "AsyncHostCallBatch",
             move |bytes: Vec<u8>| -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("AsyncHostCallBatch");
+                #[cfg(feature = "command")]
+                let execution = executions.current()?;
+                let net = &net;
+                #[cfg(feature = "command")]
+                let net = execution.as_ref().map_or(net, |e| &e.net);
+                let inbox = &inbox;
+                #[cfg(feature = "command")]
+                let inbox = execution.as_ref().map_or(inbox, |e| &e.inbox);
                 async_batch::submit(
                     &bytes,
                     &table,
-                    &net,
-                    &inbox,
+                    net,
+                    inbox,
                     &filesystem,
                     &console,
                     &prof,
@@ -1903,12 +2061,21 @@ impl GuestConfig {
         // die on resume, and one saved without and restored under one gets
         // to use the network.
         match &self.net {
-            Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
+            Some(net) => hostnet::register(
+                target,
+                net,
+                &self.profile,
+                &self.async_inbox,
+                #[cfg(feature = "command")]
+                &self.executions,
+            )?,
             None => hostnet::register(
                 target,
                 &Arc::new(hostnet::Net::disabled()),
                 &self.profile,
                 &self.async_inbox,
+                #[cfg(feature = "command")]
+                &self.executions,
             )?,
         }
 
@@ -2010,7 +2177,17 @@ impl GuestConfig {
 
     fn accept_halt_report(&self, bytes: &[u8]) -> anyhow::Result<()> {
         let report = async_batch::HaltReport::decode(bytes)?;
-        self.async_inbox
+        #[cfg(not(feature = "command"))]
+        anyhow::ensure!(
+            report.execution == 0 && report.events.is_empty(),
+            "command halt report requires the command feature"
+        );
+        #[cfg(feature = "command")]
+        let execution = self.executions.owner(report.execution)?;
+        let inbox = &self.async_inbox;
+        #[cfg(feature = "command")]
+        let inbox = execution.as_ref().map_or(inbox, |e| &e.inbox);
+        inbox
             .lock()
             .unwrap()
             .check_guest_ids(&report.ids)
@@ -2030,24 +2207,29 @@ impl GuestConfig {
                 .net
                 .clone()
                 .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let net = &net;
+            #[cfg(feature = "command")]
+            let net = execution.as_ref().map_or(net, |e| &e.net);
             let ids = self.profile.time("halt submissions", || {
                 async_batch::submit(
                     report.batch,
                     &self.host_functions,
-                    &net,
-                    &self.async_inbox,
+                    net,
+                    inbox,
                     &filesystem,
                     &self.console,
                     &self.profile,
                     true,
                 )
             })?;
-            let mut inbox = self.async_inbox.lock().unwrap();
+            let mut inbox = inbox.lock().unwrap();
             for (record, guest_id) in ids.as_chunks::<12>().0.iter().zip(report.ids) {
                 let id = u64::from_le_bytes(record[..8].try_into()?);
                 inbox.bind_guest_id(id, guest_id);
             }
         }
+        #[cfg(feature = "command")]
+        self.executions.events(report.events)?;
         Ok(())
     }
 
@@ -2329,6 +2511,7 @@ fn assemble_sandbox(
     kernel: &Option<PathBuf>,
     initrd: &Option<PathBuf>,
     entry: &Option<String>,
+    boot_commands: bool,
     scratch_mb: usize,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
@@ -2374,7 +2557,11 @@ fn assemble_sandbox(
         (0, 0)
     };
 
-    let entry = resolve_entry(entry, initrd);
+    let entry = if boot_commands {
+        None
+    } else {
+        resolve_entry(entry, initrd)
+    };
 
     // Build the kernel command line.
     //
@@ -2400,6 +2587,8 @@ fn assemble_sandbox(
         } else {
             write!(cmdline, " {e}").unwrap();
         }
+    } else if boot_commands && !mounts.is_empty() {
+        cmdline.push_str(" --");
     }
 
     let config = GuestConfig::new(
@@ -2414,6 +2603,12 @@ fn assemble_sandbox(
     )
     .with_host_functions(host_functions)
     .with_console(console);
+    #[cfg(feature = "command")]
+    let config = {
+        let mut config = config;
+        config.boot_commands = boot_commands;
+        config
+    };
 
     let mut host_funcs = HostFunctions::default();
     config.register(&mut host_funcs)?;
@@ -2426,15 +2621,18 @@ fn assemble_sandbox(
 
 /// Builds and boots a sandbox.
 ///
-/// Pick a source — [`from_initrd`](Self::from_initrd) (a CPIO rootfs on the
-/// embedded kernel, the usual case), [`from_kernel`](Self::from_kernel) (a
-/// self-contained external kernel), or [`from_snapshot`](Self::from_snapshot)
+/// Pick a source — [`from_initrd`](SandboxBuilder::from_initrd) (a CPIO rootfs on the
+/// embedded kernel, the usual case), [`from_kernel`](SandboxBuilder::from_kernel) (a
+/// self-contained external kernel), or [`from_snapshot`](SandboxBuilder::from_snapshot)
 /// (resume a saved guest) — chain the settings you need, then
-/// [`boot`](Self::boot).  Everything but the source has a default, so
+/// [`boot`](SandboxBuilder::boot).  Everything but the source has a default, so
 /// `SandboxBuilder::from_initrd(path).boot()` is a complete call.
 ///
-/// [`boot`](Self::boot) brings the guest to a running state (evolving a fresh
+/// [`boot`](SandboxBuilder::boot) brings the guest to a running state (evolving a fresh
 /// guest, or restoring a snapshot) and hands back a [`AppSandbox`].
+/// With the `command` feature, `boot_commands` instead boots without an application
+/// entry and returns a `command::CommandSandbox`. Command snapshots use a
+/// distinct `CommandSandboxBuilder` that cannot return an app sandbox.
 ///
 /// ```no_run
 /// use hyperlight_unikraft::{SandboxBuilder, Mount, NetworkPolicy};
@@ -2451,15 +2649,20 @@ fn assemble_sandbox(
 /// # Ok(())
 /// # }
 /// ```
-pub struct SandboxBuilder {
+pub struct SandboxBuilder<Mode = AppSandbox> {
+    mode: std::marker::PhantomData<fn() -> Mode>,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     entry: Option<String>,
     scratch_mb: Option<usize>,
-    /// When set, [`boot`](Self::boot) restores this snapshot instead of
+    /// When set, booting restores this snapshot instead of
     /// booting a fresh guest; `kernel`/`initrd`/`entry`/`scratch_mb` are
     /// then an error (the snapshot carries them).
     snapshot: Option<Arc<Snapshot>>,
+    #[cfg(feature = "command")]
+    snapshot_files: Vec<Arc<tempfile::TempDir>>,
+    #[cfg(feature = "command")]
+    command_state: Option<command::execution::ExecutionSnapshot>,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
@@ -2475,22 +2678,37 @@ pub struct SandboxBuilder {
     on_interrupt_handle: Option<InterruptHandleHook>,
 }
 
+/// A builder that restores a command snapshot without exposing an [`AppSandbox`].
+///
+/// Created by [`SandboxBuilder::from_command_snapshot`]. It supports the same
+/// configuration methods, but finishes only with
+/// [`boot_commands`](Self::boot_commands), not `boot`.
+#[cfg(feature = "command")]
+pub type CommandSandboxBuilder = SandboxBuilder<command::CommandSandbox>;
+
 // A builder is made on one thread and booted on another, or shared before
 // the boot.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     let _ = send_sync::<SandboxBuilder>;
+    #[cfg(feature = "command")]
+    let _ = send_sync::<CommandSandboxBuilder>;
 };
 
-impl SandboxBuilder {
+impl<Mode> SandboxBuilder<Mode> {
     /// A builder with no source and every setting at its default.
     fn empty() -> Self {
         Self {
+            mode: std::marker::PhantomData,
             kernel: None,
             initrd: None,
             entry: None,
             scratch_mb: None,
             snapshot: None,
+            #[cfg(feature = "command")]
+            snapshot_files: Vec::new(),
+            #[cfg(feature = "command")]
+            command_state: None,
             mounts: Vec::new(),
             network: None,
             listen_ports: None,
@@ -2506,7 +2724,9 @@ impl SandboxBuilder {
             on_interrupt_handle: None,
         }
     }
+}
 
+impl SandboxBuilder {
     /// Boot the embedded kernel with `path` — a CPIO archive — as the guest
     /// rootfs.  The usual entry point: the workload lives in the rootfs.
     pub fn from_initrd(path: impl Into<PathBuf>) -> Self {
@@ -2557,26 +2777,74 @@ impl SandboxBuilder {
         }
     }
 
+    /// Restore a command sandbox, including its parked executions and pending
+    /// stdin, but not output already delivered to host pipes.
+    /// Configure host functions, mounts and network policy, then call
+    /// [`CommandSandboxBuilder::boot_commands`].
+    /// No command is driven until its child handle is reacquired and polled.
+    ///
+    /// The returned builder cannot expose an app sandbox, whose snapshot API
+    /// would omit the command metadata:
+    ///
+    /// ```compile_fail
+    /// use hyperlight_unikraft::{SandboxBuilder, command::CommandSnapshot};
+    /// fn restore(snapshot: &CommandSnapshot) {
+    ///     let app = SandboxBuilder::from_command_snapshot(snapshot).boot();
+    /// }
+    /// ```
+    #[cfg(feature = "command")]
+    pub fn from_command_snapshot(snapshot: &command::CommandSnapshot) -> CommandSandboxBuilder {
+        SandboxBuilder {
+            snapshot: Some(snapshot.guest.clone()),
+            snapshot_files: snapshot.files.clone(),
+            command_state: Some(snapshot.executions.clone()),
+            ..SandboxBuilder::empty()
+        }
+    }
+
     /// [`from_snapshot`](Self::from_snapshot) with the snapshot read from
     /// `dir`, where [`AppSandbox::snapshot_to`] or [`save_snapshot`] wrote it.
     pub fn from_snapshot_dir(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::from_snapshot(load_snapshot(dir)?))
     }
 
-    /// CPIO rootfs to map for the guest (see [`from_initrd`](Self::from_initrd)).
+    /// [`from_command_snapshot`](Self::from_command_snapshot) with a snapshot
+    /// read from `dir` by [`load_command_snapshot`]. Configure host resources
+    /// again, then call [`CommandSandboxBuilder::boot_commands`].
+    #[cfg(feature = "command")]
+    pub fn from_command_snapshot_dir(dir: impl AsRef<Path>) -> Result<CommandSandboxBuilder> {
+        Ok(Self::from_command_snapshot(&load_command_snapshot(dir)?))
+    }
+
+    /// Register the host functions, bring the guest to a running state, and
+    /// return it as an [`AppSandbox`].
+    ///
+    /// A fresh guest ([`from_initrd`](Self::from_initrd) /
+    /// [`from_kernel`](Self::from_kernel)) is evolved (booted); a
+    /// [`from_snapshot`](Self::from_snapshot) source is restored.
+    /// The entry itself needs no executor. Host calls queued during boot
+    /// or resume are driven by subsequent async driving methods.
+    pub fn boot(self) -> Result<AppSandbox> {
+        self.boot_inner(false)
+    }
+}
+
+impl<Mode> SandboxBuilder<Mode> {
+    /// CPIO rootfs to map for the guest (see [`SandboxBuilder::from_initrd`]).
     pub fn initrd(mut self, path: impl Into<PathBuf>) -> Self {
         self.initrd = Some(path.into());
         self
     }
 
-    /// Swap in an external kernel (see [`from_kernel`](Self::from_kernel) for
+    /// Swap in an external kernel (see [`SandboxBuilder::from_kernel`] for
     /// the ABI caveats).
     pub fn kernel(mut self, path: impl Into<PathBuf>) -> Self {
         self.kernel = Some(path.into());
         self
     }
 
-    /// Override the auto-detected guest entry point.
+    /// Override the auto-detected guest entry point for [`SandboxBuilder::boot`].
+    /// Ignored by `boot_commands` (available with the `command` feature).
     pub fn entry(mut self, entry: impl Into<String>) -> Self {
         self.entry = Some(entry.into());
         self
@@ -2620,6 +2888,8 @@ impl SandboxBuilder {
     /// `0.0.0.0:80` is reachable at `ip` only, and two sandboxes restored
     /// from one snapshot each get a port of their own.
     /// [`AppSandbox::listen_addr`] says where the guest's port is.  The
+    /// command API exposes the same lookup on each child handle, so commands
+    /// sharing a guest port remain distinguishable. The
     /// guest still sees the address it bound (`getsockname`), for the
     /// listener and the connections it accepts, and its port must still
     /// be in [`listen_ports`](Self::listen_ports).  Applies only with a
@@ -2826,7 +3096,8 @@ impl SandboxBuilder {
 
     /// Hand `f` the sandbox's interrupt handle (the one
     /// [`AppSandbox::interrupt_handle`] returns) as soon as the sandbox
-    /// exists, before [`boot`](Self::boot) returns.  From a snapshot, that
+    /// exists, before [`SandboxBuilder::boot`] or `boot_commands` returns.
+    /// From a snapshot, that
     /// is before the `resume` entry, so a guest that spins there can be
     /// stopped: a kill that cancels the entry fails `boot` with
     /// `Error::Hyperlight(ExecutionCanceledByHost)` and frees the sandbox.
@@ -2862,21 +3133,48 @@ impl SandboxBuilder {
         self
     }
 
-    /// Register the host functions, bring the guest to a running state, and
-    /// return it as a [`AppSandbox`].
+    /// Boot directly into a [`command::CommandSandbox`], without an application entry.
     ///
-    /// A fresh guest ([`from_initrd`](Self::from_initrd) /
-    /// [`from_kernel`](Self::from_kernel)) is evolved (booted); a
-    /// [`from_snapshot`](Self::from_snapshot) source is restored.
-    /// The entry itself needs no executor. Host calls queued during boot
-    /// or resume are driven by subsequent async driving methods.
-    pub fn boot(self) -> Result<AppSandbox> {
+    /// Ignores [`entry`](Self::entry) and the rootfs's auto-detected driver.
+    /// Only kernel infrastructure and the command service start; applications
+    /// run when explicitly spawned as commands. The sandbox stays alive with
+    /// no commands, including after its last command exits. No executor is
+    /// needed for this boot.
+    ///
+    /// Restores command snapshots supplied by
+    /// [`SandboxBuilder::from_command_snapshot`]. App snapshots are rejected
+    /// before entering the guest; restore them with [`SandboxBuilder::boot`].
+    #[cfg(feature = "command")]
+    pub fn boot_commands(mut self) -> Result<command::CommandSandbox> {
+        if self.snapshot.is_some()
+            && !self
+                .command_state
+                .as_ref()
+                .is_some_and(|state| state.command_only)
+        {
+            return Err(Error::Wait(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "boot_commands requires a fresh boot or a command-only command snapshot; \
+                 restore other snapshots with boot",
+            )));
+        }
+        self.entry = None;
+        let app = self.boot_inner(true)?;
+        command::CommandSandbox::from_boot(app)
+    }
+
+    fn boot_inner(self, boot_commands: bool) -> Result<AppSandbox> {
         let Self {
+            mode: _,
             kernel,
             initrd,
             entry,
             scratch_mb,
             snapshot,
+            #[cfg(feature = "command")]
+            snapshot_files,
+            #[cfg(feature = "command")]
+            command_state,
             mounts,
             network,
             listen_ports,
@@ -2964,6 +3262,9 @@ impl SandboxBuilder {
                         .unwrap_or(DEFAULT_SCRATCH_MB)
                 });
                 let entry = entry.or_else(|| {
+                    if boot_commands {
+                        return None;
+                    }
                     if let Some(ref d) = scan.entry {
                         info!(entry = %d, "auto-detected driver entry point");
                     }
@@ -2973,6 +3274,7 @@ impl SandboxBuilder {
                     &kernel,
                     &initrd,
                     &entry,
+                    boot_commands,
                     scratch,
                     mounts,
                     network,
@@ -3048,7 +3350,15 @@ impl SandboxBuilder {
             pending: None,
             clean_scratch_bytes: 0,
             async_poisoned: false,
+            #[cfg(feature = "command")]
+            snapshot_files,
         };
+        #[cfg(feature = "command")]
+        if let Some(state) = command_state {
+            app.config
+                .executions
+                .restore(&state, &app.config.async_inbox, app.config.net.as_ref());
+        }
         if restored {
             // Put the image right for this host before anyone can observe
             // it: the kernel reseeds its CSPRNG and re-establishes the
@@ -3190,6 +3500,8 @@ pub struct AppSandbox {
     clean_scratch_bytes: u64,
     async_calls: async_calls::PendingCalls,
     async_poisoned: bool,
+    #[cfg(feature = "command")]
+    snapshot_files: Vec<Arc<tempfile::TempDir>>,
 }
 
 struct AsyncDriveDropGuard<'a> {
@@ -3579,11 +3891,20 @@ impl AppSandbox {
     /// branch return EINTR without invoking host handlers. Completed but undelivered host
     /// results are interrupted too. Already-delivered guest results are preserved.
     /// This does not undo external effects or make arbitrary retries safe.
+    /// Capturing with the `command` feature requires it on restore, even for
+    /// this app API: snapshots retain their registered host-function signatures.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
         let snapshot = self.sandbox.snapshot()?;
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    #[cfg(feature = "command")]
+    pub(crate) fn checkpoint_command_inputs(&mut self, batch: Vec<u8>) -> Result<()> {
+        self.check_snapshot()?;
+        self.sandbox.call::<()>("CommandCheckpoint", (batch,))?;
+        Ok(())
     }
 
     fn check_snapshot(&self) -> Result<()> {
@@ -3667,6 +3988,8 @@ impl AppSandbox {
     /// restore of a snapshot that fits succeeds, guest function calls,
     /// snapshots and driving fail with `Error::Hyperlight(PoisonedSandbox)`.
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+        #[cfg(not(feature = "command"))]
+        check_snapshot_features(&snapshot)?;
         let recorded = snapshot_scratch_mb(&snapshot);
         self.async_poisoned = true;
         let sandbox = &mut self.sandbox;
@@ -3809,6 +4132,8 @@ fn restore_snapshot(
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
 ) -> Result<(Sandbox, GuestConfig)> {
+    #[cfg(not(feature = "command"))]
+    check_snapshot_features(&snapshot)?;
     // The snapshot's own layout sizes the guest; the config carries the
     // size the snapshot recorded, if it did.
     let config = GuestConfig::new(
@@ -3850,6 +4175,26 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[cfg(not(feature = "command"))]
+    #[test]
+    fn command_halt_reports_require_the_feature() {
+        let config = GuestConfig::new(String::new(), None, 0, 0, vec![], None, None, None);
+        let mut root = vec![0; 44];
+        root[..4].copy_from_slice(&2u32.to_le_bytes());
+        let mut owned = root.clone();
+        owned[32..40].copy_from_slice(&1u64.to_le_bytes());
+        let mut events = root.clone();
+        events[40..44].copy_from_slice(&24u32.to_le_bytes());
+        events.extend_from_slice(&[0; 24]);
+        for report in [owned, events] {
+            let error = config.accept_halt_report(&report).unwrap_err();
+            assert!(error.to_string().contains("command feature"), "{error}");
+            assert!(config.events.lock().unwrap().is_empty());
+        }
+        config.accept_halt_report(&root).unwrap();
+        assert!(!config.events.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     #[ignore = "requires a hypervisor and build-elfloader/python-rootfs.cpio"]
@@ -4042,6 +4387,40 @@ mod tests {
             describe_snapshot_tag(&tag),
             format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn snapshot_reference_prefers_current_release_over_compatible_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = format!("0.0.0-{SNAPSHOT_KEY}");
+        let current = snapshot_tag().to_string();
+        for tags in [
+            vec![older.as_str(), current.as_str()],
+            vec![current.as_str(), older.as_str()],
+            vec![older.as_str()],
+        ] {
+            let manifests: Vec<_> = tags
+                .iter()
+                .map(|tag| {
+                    serde_json::json!({
+                        "annotations": {"org.opencontainers.image.ref.name": tag}
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.path().join("index.json"),
+                serde_json::to_vec(&serde_json::json!({"manifests": manifests})).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                snapshot_reference(dir.path()).unwrap().as_str(),
+                if tags.contains(&current.as_str()) {
+                    &current
+                } else {
+                    &older
+                }
+            );
+        }
     }
 
     /// The builder is `Sync` without the function being so: it may hold a

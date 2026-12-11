@@ -134,6 +134,7 @@ macro_rules! register_fs {
         let attempt = operation.clone();
         $target.register_host_function(concat!($name, "_try"), move |$($arg: $ty),*| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host(concat!($name, "_try"));
+            let (inbox, poll_immediately) = inbox()?;
             let mut operation = attempt($($arg),*);
             // Room for it first: an operation refused once it has run in
             // part would leave the guest an error for work half done.
@@ -147,7 +148,7 @@ macro_rules! register_fs {
             // a Tokio runtime: a backend may need one to make a timer or a
             // socket, and `submit` enters the guest without. There the
             // operation is left for the driver, as a batched one is.
-            let first = if tokio::runtime::Handle::try_current().is_ok() {
+            let first = if poll_immediately && tokio::runtime::Handle::try_current().is_ok() {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 operation.as_mut().poll(&mut cx)
             } else {
@@ -760,7 +761,19 @@ pub(crate) fn register(
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
     inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
+    #[cfg(feature = "command")] executions: &Arc<crate::command::execution::Executions>,
 ) -> crate::Result<Arc<BatchFunctions>> {
+    let inbox = inbox.clone();
+    #[cfg(feature = "command")]
+    let executions = executions.clone();
+    let inbox = move || -> hyperlight_host::Result<_> {
+        #[cfg(feature = "command")]
+        if let Some(execution) = executions.current()? {
+            // Command futures are polled only by their driver, outside VM entry.
+            return Ok((execution.inbox.clone(), false));
+        }
+        Ok((inbox.clone(), true))
+    };
     let mut batch = BatchFunctions::new();
     let mut opened = Vec::with_capacity(mounts.len());
     for (i, m) in mounts.iter().enumerate() {

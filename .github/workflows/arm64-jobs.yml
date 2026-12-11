@@ -229,6 +229,13 @@ jobs:
           HYPERLIGHT_MAX_SURROGATES: 8
           HYPERLIGHT_INITIAL_SURROGATES: 0
 
+      - name: Command API tests
+        run: cargo test --locked --features command --lib --test command --test cpio --test restore_host_calls
+        env:
+          RUST_TEST_THREADS: ${{ matrix.os == 'windows' && 4 || 1 }}
+          HYPERLIGHT_MAX_SURROGATES: 8
+          HYPERLIGHT_INITIAL_SURROGATES: 0
+
   # The static hluk static-arm64 built, booting a guest on the KVM runner.
   static-boot-arm64:
     name: static (linux-arm64)

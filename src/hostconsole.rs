@@ -250,12 +250,11 @@ impl Request {
                     .map_err(anyhow::Error::msg)
             }
             Self::Write(stream, bytes) => {
-                let output = console
-                    .pending
+                let mut inbox = inbox.lock().unwrap();
+                let output = inbox
+                    .console_output
                     .write(console, stream, bytes, profile.clone());
                 inbox
-                    .lock()
-                    .unwrap()
                     .submit_tracked_reply(
                         async move {
                             let count = output
@@ -271,44 +270,100 @@ impl Request {
                     )
                     .map_err(anyhow::Error::msg)
             }
-            Self::Read(len) => {
-                let slot = Arc::new(Mutex::new(None::<InputChunk>));
-                let ready = slot.clone();
-                let cancelled = slot.clone();
-                let profile = profile.clone();
-                inbox
-                    .lock()
-                    .unwrap()
-                    .submit_tracked_reply(
-                        async move {
-                            let chunk = input()?.read(len).await?;
-                            let reply = profile.time("batch ReadStdin", || {
-                                let mut reply = vec![crate::HOST_CALL_OK];
-                                reply.extend_from_slice(&(chunk.bytes.len() as i32).to_le_bytes());
-                                reply.extend_from_slice(&chunk.bytes);
-                                reply
-                            });
-                            *ready.lock().unwrap() = Some(chunk);
-                            Ok(reply)
-                        },
-                        move || {
-                            cancelled.lock().unwrap().take();
-                        },
-                        move || {
-                            if let Some(mut chunk) = slot.lock().unwrap().take() {
-                                chunk.bytes.clear();
-                            }
-                        },
-                    )
-                    .map_err(anyhow::Error::msg)
-            }
+            Self::Read(len) => submit_read(async move { input()?.read(len).await }, inbox, profile),
         }
     }
+}
+
+fn submit_read(
+    read: impl std::future::Future<Output = io::Result<InputChunk>> + Send + 'static,
+    inbox: &Arc<Mutex<async_calls::Inbox>>,
+    profile: &Arc<Profile>,
+) -> anyhow::Result<u64> {
+    let slot = Arc::new(Mutex::new(None::<InputChunk>));
+    let ready = slot.clone();
+    let cancelled = slot.clone();
+    let profile = profile.clone();
+    let mut inbox = inbox.lock().unwrap();
+    let id = inbox
+        .submit_tracked_reply(
+            async move {
+                let chunk = read.await?;
+                let reply = profile.time("batch ReadStdin", || {
+                    let mut reply = vec![crate::HOST_CALL_OK];
+                    reply.extend_from_slice(&(chunk.bytes.len() as i32).to_le_bytes());
+                    reply.extend_from_slice(&chunk.bytes);
+                    reply
+                });
+                *ready.lock().unwrap() = Some(chunk);
+                Ok(reply)
+            },
+            move || {
+                cancelled.lock().unwrap().take();
+            },
+            move || {
+                if let Some(mut chunk) = slot.lock().unwrap().take() {
+                    chunk.bytes.clear();
+                }
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    // Cancellation returns the input lease; a snapshot must not replay its bytes.
+    #[cfg(feature = "command")]
+    inbox.mark_resource_bound(id);
+    Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn console_writes_are_driven_only_by_their_own_inbox() {
+        for cancel in [false, true] {
+            let console = Arc::new(Console::new(1024, false, false));
+            let mut first = async_calls::PendingCalls::default();
+            let mut second = async_calls::PendingCalls::default();
+            first.inbox.lock().unwrap().negotiated = true;
+            second.inbox.lock().unwrap().negotiated = true;
+            for bytes in [b"first".to_vec(), b"-last".to_vec()] {
+                Request::Write(Stream::Out, bytes)
+                    .submit(&console, &first.inbox, &Profile::new())
+                    .unwrap();
+            }
+            Request::Write(Stream::Err, b"second".to_vec())
+                .submit(&console, &second.inbox, &Profile::new())
+                .unwrap();
+            futures::future::poll_fn(|cx| second.poll_batch(cx))
+                .await
+                .unwrap();
+            second.delivered();
+            assert_eq!(console.output.lock().unwrap().text, "second");
+            if cancel {
+                first.clear();
+            } else {
+                futures::future::poll_fn(|cx| first.poll_batch(cx))
+                    .await
+                    .unwrap();
+                first.delivered();
+            }
+            Request::Write(Stream::Err, b"-done".to_vec())
+                .submit(&console, &second.inbox, &Profile::new())
+                .unwrap();
+            futures::future::poll_fn(|cx| second.poll_batch(cx))
+                .await
+                .unwrap();
+            second.delivered();
+            assert_eq!(
+                console.output.lock().unwrap().text,
+                if cancel {
+                    "second-done"
+                } else {
+                    "secondfirst-last-done"
+                }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn cancelled_output_is_not_replayed_by_its_successor() {
@@ -335,12 +390,9 @@ mod tests {
     #[tokio::test]
     async fn output_keeps_submission_order_when_polled_backwards() {
         let console = Arc::new(Console::new(1024, false, false));
-        let first = console
-            .pending
-            .write(&console, Stream::Out, b"first".to_vec(), Profile::new());
-        let last = console
-            .pending
-            .write(&console, Stream::Err, b"last".to_vec(), Profile::new());
+        let queue = OutputQueue::default();
+        let first = queue.write(&console, Stream::Out, b"first".to_vec(), Profile::new());
+        let last = queue.write(&console, Stream::Err, b"last".to_vec(), Profile::new());
         assert_eq!(last.reply.await.unwrap(), 4);
         assert_eq!(first.reply.await.unwrap(), 5);
         assert_eq!(console.output.lock().unwrap().text, "firstlast");
@@ -350,18 +402,20 @@ mod tests {
     #[tokio::test]
     async fn restore_does_not_replay_unpolled_output() {
         let console = Arc::new(Console::new(1024, false, false));
-        drop(
-            console
-                .pending
-                .write(&console, Stream::Out, b"old".to_vec(), Profile::new()),
-        );
+        let mut engine = async_calls::PendingCalls::default();
+        engine.inbox.lock().unwrap().negotiated = true;
+        Request::Write(Stream::Out, b"old".to_vec())
+            .submit(&console, &engine.inbox, &Profile::new())
+            .unwrap();
+        engine.clear();
         console.forget();
-        console
-            .pending
-            .write(&console, Stream::Out, b"new".to_vec(), Profile::new())
-            .reply
+        Request::Write(Stream::Out, b"new".to_vec())
+            .submit(&console, &engine.inbox, &Profile::new())
+            .unwrap();
+        futures::future::poll_fn(|cx| engine.poll_batch(cx))
             .await
             .unwrap();
+        engine.delivered();
         assert_eq!(console.output.lock().unwrap().text, "new");
     }
 
@@ -385,5 +439,42 @@ mod tests {
         next.bytes.clear();
         drop(next);
         assert!(input.read(4).await.unwrap().bytes.is_empty());
+    }
+
+    #[cfg(feature = "command")]
+    #[tokio::test]
+    async fn parked_console_reads_do_not_replay_returned_input() {
+        for delivered in [false, true] {
+            let input = Arc::new(Input::start(io::Cursor::new(b"abcdef".to_vec())).unwrap());
+            let reader = input.clone();
+            let mut engine = async_calls::PendingCalls::default();
+            engine.inbox.lock().unwrap().negotiated = true;
+            submit_read(
+                async move { reader.read(3).await },
+                &engine.inbox,
+                &Profile::new(),
+            )
+            .unwrap();
+            futures::future::poll_fn(|cx| engine.poll_batch(cx))
+                .await
+                .unwrap();
+            assert!(
+                async_calls::batch_records(&engine.snapshot_batch())
+                    .next()
+                    .is_none()
+            );
+            if delivered {
+                engine.delivered();
+            } else {
+                assert!(
+                    async_calls::batch_records(&engine.suspend())
+                        .next()
+                        .is_none()
+                );
+            }
+            let mut next = input.read(3).await.unwrap();
+            assert_eq!(next.bytes, if delivered { b"def" } else { b"abc" });
+            next.bytes.clear();
+        }
     }
 }
