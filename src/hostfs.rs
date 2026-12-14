@@ -228,6 +228,39 @@ pub struct FileStat {
     pub accessed: SystemTime,
     pub modified: SystemTime,
     pub changed: SystemTime,
+    /// Which file this is, whatever path led to it: only a host
+    /// directory's mount says, for the guest's read cache.
+    pub(crate) identity: Option<FileId>,
+}
+
+/// What tells one file of the host from every other, under any of its
+/// names (a hard link, a path through a symbolic link, a second mount of
+/// its directory): the device and inode numbers.
+pub(crate) type FileId = (u64, u64);
+
+/// Turns a file's device and inode numbers into the identity the guest is
+/// given: as good for telling files apart, and it says nothing of the
+/// host's file systems.  The key is the sandbox's own, and random.
+#[derive(Clone, Copy)]
+struct GuestIds(u64, u64);
+
+impl GuestIds {
+    fn new() -> Self {
+        use std::hash::BuildHasher;
+        let random = std::hash::RandomState::new();
+        Self(random.hash_one(0u8), random.hash_one(1u8))
+    }
+
+    fn of(&self, id: FileId) -> FileId {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let half = |which: u8| {
+            let mut h = DefaultHasher::new();
+            (self.0, self.1, id, which).hash(&mut h);
+            h.finish()
+        };
+        // Never both zero, which stands for a file that is not known.
+        (half(0) | 1, half(1))
+    }
 }
 
 impl FileStat {
@@ -239,6 +272,7 @@ impl FileStat {
             accessed: UNIX_EPOCH,
             modified: UNIX_EPOCH,
             changed: UNIX_EPOCH,
+            identity: None,
         }
     }
 
@@ -250,6 +284,7 @@ impl FileStat {
             accessed: UNIX_EPOCH,
             modified: UNIX_EPOCH,
             changed: UNIX_EPOCH,
+            identity: None,
         }
     }
 
@@ -394,7 +429,28 @@ impl DirBackend {
             accessed,
             modified,
             changed,
+            identity: identity(&m).filter(|_| settled(changed)),
         })
+    }
+
+    /// [`read`](Self::read), and what the file read was: the one the path
+    /// named as it was opened.  No note when the file changed while it was
+    /// read (the bytes may be of two states of it), or too lately to tell
+    /// a change from none by its times ([`settled`]).
+    fn read_noted(
+        &self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, Option<FileNote>)> {
+        let mut file = self.0.open(path)?;
+        let before = note(&file.metadata()?);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let n = file.read(buf)?;
+        let after = note(&file.metadata()?);
+        Ok((n, before.filter(|_| before == after)))
     }
 
     fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -609,6 +665,9 @@ impl FsBackend for AsyncDirBackend {
 struct Backend {
     asynchronous: Arc<dyn FsBackend>,
     immediate: Arc<dyn FsBackend>,
+    /// The host directory behind the two, for the call of the guest's read
+    /// cache, where the guest caches the mount (`Mount::caches`).
+    cached: Option<Arc<DirBackend>>,
 }
 
 /// The backend serving `mount`: its own, or its host directory's.
@@ -617,6 +676,7 @@ fn open_backend(mount: &Mount) -> crate::Result<Backend> {
         return Ok(Backend {
             asynchronous: backend.clone(),
             immediate: backend.clone(),
+            cached: None,
         });
     }
     let d = Dir::open_ambient_dir(&mount.host_path, ambient_authority()).map_err(|source| {
@@ -633,9 +693,10 @@ fn open_backend(mount: &Mount) -> crate::Result<Backend> {
             immediate: false,
         }),
         immediate: Arc::new(AsyncDirBackend {
-            directory,
+            directory: directory.clone(),
             immediate: true,
         }),
+        cached: mount.caches().then_some(directory),
     })
 }
 
@@ -659,6 +720,17 @@ impl Mounts {
                 },
                 immediate: self.immediate,
             })
+            .ok_or(errno::EINVAL)
+    }
+
+    /// The host directory of mount `idx`, for the call of the guest's read
+    /// cache, which it makes only for a mount it caches: `EINVAL` for
+    /// another.
+    fn cached(&self, idx: i32) -> Result<&DirBackend, i32> {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| self.entries.get(i))
+            .and_then(|(backend, _)| backend.cached.as_deref())
             .ok_or(errno::EINVAL)
     }
 
@@ -760,8 +832,10 @@ pub(crate) fn register(
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
     inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
+    cache_filled: &Arc<std::sync::atomic::AtomicBool>,
 ) -> crate::Result<Arc<BatchFunctions>> {
     let mut batch = BatchFunctions::new();
+    let ids = GuestIds::new();
     let mut opened = Vec::with_capacity(mounts.len());
     for (i, m) in mounts.iter().enumerate() {
         opened.push((open_backend(m)?, m.readonly));
@@ -788,6 +862,9 @@ pub(crate) fn register(
     //   [16]     u8   is_dir
     //   [17]     u8   is_file
     //   [18..54] atime, mtime, ctime: each i64 seconds since the epoch, u32 nanoseconds
+    //   [54]     u8   whether the file's identity follows (else zeros; and
+    //            for a file that has not `settled`, for the read cache)
+    //   [55..71] u64, u64  the identity: the same for every path to the file
     {
         let mounts = mounts.clone();
         register_fs!(
@@ -815,6 +892,10 @@ pub(crate) fn register(
                             buf.extend(secs.to_le_bytes());
                             buf.extend(nanos.to_le_bytes());
                         }
+                        let (dev, ino) = st.identity.map(|id| ids.of(id)).unwrap_or_default();
+                        buf.push(st.identity.is_some() as u8);
+                        buf.extend(dev.to_le_bytes());
+                        buf.extend(ino.to_le_bytes());
                         debug_assert_eq!(buf.len(), STAT_LEN);
                         buf
                     }
@@ -845,25 +926,71 @@ pub(crate) fn register(
                   offset: u64,
                   len: u64|
                   -> hyperlight_host::Result<Vec<u8>> {
-                let backend = match mounts.get(mount_idx) {
-                    Ok(b) => b,
-                    Err(code) => return Ok(status_vec(code)),
-                };
-                let len = (len.min(CHUNK as u64) as usize).max(1);
-                let mut buf = vec![0u8; 4 + len];
-                Ok(match backend.read(&path, offset, &mut buf[4..]).await {
-                    Ok(n) => {
-                        // A backend that says it read more than it was given
-                        // room for is cut to the room.
-                        buf.truncate(4 + n.min(len));
-                        buf
-                    }
-                    Err(e) => errno_vec(e),
-                })
+                Ok(read_bytes(&mounts, mount_idx, &path, offset, len).await)
             },
         );
     }
 
+    // ── fs_read_cache ───────────────────────────────────────────
+    //
+    // fs_read_bytes, as the guest calls it for a file it caches (a mount
+    // made with `Mount::cached`, which is read-only).  It says which file
+    // it read: the guest keeps what it cached by the file's identity, and
+    // a path may have come to name another file since the guest last
+    // asked.  Only for such a mount: `EINVAL` for any other.
+    //
+    // Returns Vec<u8>:
+    //   [0..4]   i32  status (0 or -errno)
+    //   [4..53]  a note of the file read:
+    //            u8   whether the note is known (else zeros)
+    //            u64, u64  the file's identity, as in fs_stat
+    //            u64  its size
+    //            i64, u32; i64, u32  its modification and status change
+    //                 times, as in fs_stat
+    //   [53..]   the data, none with a note of zeros: the file changed
+    //            while it was read, or too lately (`settled`), and the
+    //            guest reads it with fs_read_bytes
+    //
+    // It also notes that the guest now holds file contents, to drop before
+    // a snapshot.
+    {
+        let entries = mounts.entries.clone();
+        let prof = profile.clone();
+        let filled = cache_filled.clone();
+        target.register_host_function(
+            "fs_read_cache",
+            move |mount_idx: i32,
+                  path: String,
+                  offset: u64,
+                  len: u64|
+                  -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("fs_read_cache");
+                filled.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mounts = Mounts {
+                    entries: entries.clone(),
+                    immediate: true,
+                };
+                let len = (len.min(CHUNK as u64) as usize).max(1);
+                let mut buf = vec![0u8; CACHE_READ_HEAD + len];
+                let read = mounts.cached(mount_idx).and_then(|d| {
+                    d.read_noted(&path, offset, &mut buf[CACHE_READ_HEAD..])
+                        .map_err(|e| -neg_errno(e))
+                });
+                Ok(match read {
+                    // Bytes of a file the host says nothing of are not
+                    // kept: they are not sent.
+                    Ok((n, Some(note))) => {
+                        let head = cache_head(0, Some(note), ids);
+                        buf[..CACHE_READ_HEAD].copy_from_slice(&head);
+                        buf.truncate(CACHE_READ_HEAD + n.min(len));
+                        buf
+                    }
+                    Ok((_, None)) => cache_head(0, None, ids),
+                    Err(code) => cache_head(code, None, ids),
+                })
+            },
+        )?;
+    }
     // ── fs_write_bytes ──────────────────────────────────────────
     //
     // `append`: 0 = write at offset, nonzero = append (O_APPEND).
@@ -1199,8 +1326,119 @@ pub(crate) fn register(
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+/// An `fs_read_bytes` reply: up to `len` bytes (and [`CHUNK`]) of `path`
+/// from `offset`, behind the status.
+async fn read_bytes(mounts: &Mounts, mount_idx: i32, path: &str, offset: u64, len: u64) -> Vec<u8> {
+    let backend = match mounts.get(mount_idx) {
+        Ok(b) => b,
+        Err(code) => return status_vec(code),
+    };
+    let len = (len.min(CHUNK as u64) as usize).max(1);
+    let mut buf = vec![0u8; 4 + len];
+    match backend.read(path, offset, &mut buf[4..]).await {
+        Ok(n) => {
+            // A backend that says it read more than it was given
+            // room for is cut to the room.
+            buf.truncate(4 + n.min(len));
+            buf
+        }
+        Err(e) => errno_vec(e),
+    }
+}
+
+/// What the guest's read cache is told of a file: which it is, and what
+/// changes when the file does, as `fs_stat` gives them.
+#[derive(Clone, Copy, PartialEq)]
+struct FileNote {
+    id: FileId,
+    size: u64,
+    modified: SystemTime,
+    changed: SystemTime,
+}
+
+/// A note in a reply: whether it is known, the identity, the size, and
+/// the modification and status change times.
+const NOTE_LEN: usize = 1 + 16 + 8 + 2 * 12;
+
+/// What is ahead of the data in a reply to `fs_read_cache`: the status
+/// and the note of the file read.
+const CACHE_READ_HEAD: usize = 4 + NOTE_LEN;
+
+/// What `m` says of its file, where the host can tell which file it is
+/// and the file has [`settled`].
+fn note(m: &cap_std::fs::Metadata) -> Option<FileNote> {
+    let [_, modified, changed] = times(m);
+    if !settled(changed) {
+        return None;
+    }
+    Some(FileNote {
+        id: identity(m)?,
+        size: m.len(),
+        modified,
+        changed,
+    })
+}
+
+/// How long a file must have been left alone (by its status change time)
+/// before the guest's read cache is told which file it is.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Whether a file whose status last changed at `changed` was left alone
+/// for [`SETTLE`].  The cache takes a file whose size and times are as
+/// they were for the file as it was, and a change within the granularity
+/// of the file system's timestamps (or a new file given a removed one's
+/// inode number in that time) can leave them so.  Any change made after
+/// the cache read the file then gives a status change time later than the
+/// one it read under, which is at least `SETTLE` old: the file system's
+/// clock would have to go back, or lag by more, to give an equal one.  A
+/// status change time cannot be set, as a modification time can.
+fn settled(changed: SystemTime) -> bool {
+    SystemTime::now()
+        .checked_sub(SETTLE)
+        .is_some_and(|line| changed <= line)
+}
+
+/// The head of a reply to `fs_read_cache`: `-code`, and the note of the
+/// file read, zeros when there is none.
+fn cache_head(code: i32, note: Option<FileNote>, ids: GuestIds) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(CACHE_READ_HEAD);
+    buf.extend((-code).to_le_bytes());
+    let Some(note) = note else {
+        buf.extend([0u8; NOTE_LEN]);
+        return buf;
+    };
+    let (dev, ino) = ids.of(note.id);
+    buf.push(1);
+    buf.extend(dev.to_le_bytes());
+    buf.extend(ino.to_le_bytes());
+    buf.extend(note.size.to_le_bytes());
+    for t in [note.modified, note.changed] {
+        let (secs, nanos) = split_time(t);
+        buf.extend(secs.to_le_bytes());
+        buf.extend(nanos.to_le_bytes());
+    }
+    buf
+}
+
+/// Which file `m` is of, where the host can tell.  Not on Windows, whose
+/// file index the standard library does not give: no file is cached there.
+/// Nor where the file system gives no inode number (some FUSE file
+/// systems report 0): it tells no file from another.
+fn identity(m: &cap_std::fs::Metadata) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        (m.ino() != 0).then(|| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
 /// The length of a successful `fs_stat` reply.
-const STAT_LEN: usize = 18 + 3 * 12;
+const STAT_LEN: usize = 18 + 3 * 12 + 1 + 16;
 
 /// A guest path as cap-std takes it: the empty path the mount root goes
 /// by is `.` to cap-std.
@@ -1383,5 +1621,32 @@ mod tests {
             listed.len(),
             HOST_CALL_MAX.saturating_sub(LIST_HDR) / 103 + 1
         );
+    }
+
+    /// The read cache is told which file a path names only once the file
+    /// has settled: a change made within a tick of the file system's clock
+    /// may leave its size and times as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_has_not_settled_is_not_named_to_the_read_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"contents").unwrap();
+        let backend = DirBackend(Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap());
+        let mut buf = [0u8; 16];
+        assert_eq!(backend.stat("f").unwrap().identity, None);
+        let (n, note) = backend.read_noted("f", 0, &mut buf).unwrap();
+        assert_eq!((&buf[..n], note.is_none()), (&b"contents"[..], true));
+
+        assert!(settled(
+            SystemTime::now() - SETTLE - Duration::from_millis(1)
+        ));
+        assert!(!settled(
+            SystemTime::now() - SETTLE + Duration::from_millis(100)
+        ));
+        assert!(!settled(SystemTime::now() + Duration::from_secs(60)));
+        std::thread::sleep(SETTLE + Duration::from_millis(100));
+        assert!(backend.stat("f").unwrap().identity.is_some());
+        let (_, note) = backend.read_noted("f", 0, &mut buf).unwrap();
+        assert!(note.is_some_and(|note| note.size == 8));
     }
 }

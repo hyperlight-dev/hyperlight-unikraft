@@ -40,8 +40,9 @@ const EROFS: i32 = 30;
 /// The longest name a listing carries, and link target `fs_readlink` does.
 const NAME_MAX: usize = 255;
 const PATH_MAX: usize = 4095;
-/// `fs_stat`'s reply: status, size, mode, two kind bytes and three times.
-const STAT_LEN: usize = 4 + 8 + 4 + 2 + 3 * 12;
+/// `fs_stat`'s reply: status, size, mode, two kind bytes, three times, and
+/// whether the file's identity follows, with its two numbers.
+const STAT_LEN: usize = 4 + 8 + 4 + 2 + 3 * 12 + 1 + 16;
 
 fuzz_target!(
     init: {
@@ -564,7 +565,8 @@ fn check_reply(name: &str, args: &[ParameterValue], reply: ReturnValue, secret: 
                 u8::from(mode & S_IFMT == S_IFREG),
                 "{name}: is_file"
             );
-            for t in reply[18..].chunks(12) {
+            assert!(reply[54] <= 1, "{name}: has_identity");
+            for t in reply[18..54].chunks(12) {
                 let nanos = u32::from_le_bytes(t[8..].try_into().unwrap());
                 assert!(nanos < 1_000_000_000, "{name}: {nanos} nanoseconds");
             }

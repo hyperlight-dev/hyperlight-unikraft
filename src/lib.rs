@@ -157,6 +157,12 @@ pub enum Error {
          brackets (it is passed to the kernel in its vfs.fstab list)"
     )]
     MountPath { guest_path: String },
+    /// A mount that is cached and not read-only.
+    #[error(
+        "the guest mount {guest_path} is cached but not read-only: the guest caches only the \
+         files of a read-only mount (Mount::ro, or HOST:GUEST:ro:cache)"
+    )]
+    MountCached { guest_path: String },
     /// A host mount directory could not be opened.
     #[error(
         "cannot open the host directory {} for the guest mount {guest_path}: {source}",
@@ -966,6 +972,9 @@ pub struct Mount {
     /// Mount read-only (`true` → `MNT_RDONLY`, writes return `EROFS`).
     pub readonly: bool,
     backend: Option<Arc<dyn FsBackend>>,
+    /// Have the guest cache what it reads of the mount's files
+    /// ([`cached`](Self::cached)).
+    pub cached: bool,
 }
 
 impl std::fmt::Debug for Mount {
@@ -975,6 +984,7 @@ impl std::fmt::Debug for Mount {
             .field("host_path", &self.host_path)
             .field("readonly", &self.readonly)
             .field("backend", &self.backend.is_some())
+            .field("cached", &self.cached)
             .finish()
     }
 }
@@ -990,6 +1000,7 @@ impl Mount {
             host_path: host_path.into(),
             readonly: false,
             backend: None,
+            cached: false,
         }
     }
 
@@ -1034,7 +1045,43 @@ impl Mount {
             host_path: PathBuf::new(),
             readonly,
             backend: Some(backend),
+            cached: false,
         }
+    }
+
+    /// Have the guest keep what it reads of this mount's files in small
+    /// pieces, so that reading them again is a copy inside the guest and
+    /// not a host call.  Off by default.  It works the same under every
+    /// hypervisor: the cache is the guest's own memory, at most 64 MiB of
+    /// it and a quarter of what the guest has free.
+    ///
+    /// Only for a read-only mount ([`Mount::ro`]): a sandbox with a mount
+    /// that is cached and writable is not built
+    /// ([`Error::MountCached`]).  The guest then changes nothing through
+    /// the mount, and anything else that changes its files (the host,
+    /// another program, the same guest through a writable mount of the
+    /// same directory) is **seen when the guest next opens the file, or
+    /// reads a part of it that it does not hold**; a descriptor it
+    /// already holds goes on reading what was kept.  A file changed in the
+    /// last two seconds is not kept at all.  Turn this on for directories
+    /// whose files are left alone while the guest reads them, or where
+    /// reading a slightly old file is fine.  See `docs/fs.md`.
+    ///
+    /// A read-only [`backend`](Self::backend) mount takes it and is not
+    /// cached (a writable one is refused as any other); nor is anything on
+    /// a host that cannot tell the guest which file a path names
+    /// (Windows).
+    pub fn cached(mut self, on: bool) -> Self {
+        self.cached = on;
+        self
+    }
+
+    /// Whether the guest is told to cache this mount's files: a host
+    /// directory mounted read-only with [`cached`](Self::cached).  A
+    /// backend's calls may take their time, and the guest caches only
+    /// where the host answers at once.
+    pub(crate) fn caches(&self) -> bool {
+        self.cached && self.readonly && self.backend.is_none()
     }
 }
 
@@ -1370,6 +1417,9 @@ pub(crate) struct GuestConfig {
     host_functions: HostFunctionTable,
     async_inbox: Arc<Mutex<async_calls::Inbox>>,
     batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
+    /// Whether the guest has read into its file cache ([`Mount::cached`])
+    /// since it last dropped it.
+    file_cache_filled: Arc<std::sync::atomic::AtomicBool>,
     halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
@@ -1421,6 +1471,7 @@ impl GuestConfig {
             host_functions: HostFunctionTable::default(),
             async_inbox: Arc::default(),
             batch_filesystem: Mutex::default(),
+            file_cache_filled: Arc::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -1842,7 +1893,13 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        let filesystem = hostfs::register(
+            target,
+            &self.mounts,
+            &self.profile,
+            &self.async_inbox,
+            &self.file_cache_filled,
+        )?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -2274,6 +2331,13 @@ fn fstab_entries(mounts: &[Mount]) -> Result<String> {
                 guest_path: m.guest_path.clone(),
             });
         }
+        // The guest's cache is never told of a write, so there must be
+        // none through a mount it caches.
+        if m.cached && !m.readonly {
+            return Err(Error::MountCached {
+                guest_path: m.guest_path.clone(),
+            });
+        }
         if i > 0 {
             entries.push(' ');
         }
@@ -2285,7 +2349,13 @@ fn fstab_entries(mounts: &[Mount]) -> Result<String> {
         // makes its calls for the mount without parking the calling thread
         // (hostfs_call_int() in the kernel says what parking would risk).
         // A backend may take its time: its mount's calls park.
-        let opts = if m.backend.is_none() { "immediate" } else { "" };
+        // "cache": the guest keeps what it reads of the mount's files
+        // (`Mount::cached`).
+        let opts = match (m.backend.is_none(), m.caches()) {
+            (true, true) => "immediate,cache",
+            (true, false) => "immediate",
+            (false, _) => "",
+        };
         // Without trailing slashes, as the kernel keeps a mount point:
         // one with them would not match its own mount on a restore.
         let path = match m.guest_path.trim_end_matches('/') {
@@ -3581,9 +3651,34 @@ impl AppSandbox {
     /// This does not undo external effects or make arbitrary retries safe.
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
+        self.drop_file_cache()?;
         let snapshot = self.sandbox.snapshot()?;
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
+    }
+
+    /// Have the guest free what it cached of its mounts' files
+    /// ([`Mount::cached`]), ahead of a snapshot.  A snapshot keeps a copy
+    /// of every page the guest has in use: a cache left in place would be
+    /// stored in it, and every guest restored from it would read those
+    /// copies whatever the files then held.  The guest fills its cache
+    /// again as it reads.
+    ///
+    /// One guest entry that runs no guest thread, and only when the guest
+    /// has read into its cache since it last dropped it.
+    fn drop_file_cache(&mut self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.config.file_cache_filled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let sandbox = &mut self.sandbox;
+        self.config.profile.entry("hostfs_cache_drop", || {
+            sandbox.call::<Vec<u8>>("hostfs_cache_drop", ())
+        })?;
+        self.config
+            .file_cache_filled
+            .store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn check_snapshot(&self) -> Result<()> {
@@ -3634,6 +3729,7 @@ impl AppSandbox {
     pub fn snapshot_with_scratch_mb(&mut self, mb: usize) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
+        self.drop_file_cache()?;
         let snapshot = self.sandbox.snapshot_with_options(&options)?;
         // The sandbox continues from the capture, on its scratch size.
         self.config.scratch_size = Some(mb_to_bytes(mb));
@@ -3673,6 +3769,11 @@ impl AppSandbox {
         self.config
             .profile
             .time("restore: hyperlight", || sandbox.restore(snapshot))?;
+        // A snapshot holds no cached file (`drop_file_cache`), and a guest
+        // drops what one from elsewhere held as it resumes.
+        self.config
+            .file_cache_filled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // The sandbox takes the snapshot's scratch size, which can differ
         // from its own: known where the snapshot recorded it, unknown
         // where it did not.
@@ -4479,6 +4580,54 @@ mod tests {
             format!(" vfs.fstab=[{entries}]")
         );
         assert_eq!(fstab_entries(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn fstab_says_which_mounts_the_guest_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(a.join("inner")).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let opts = |mounts: &[Mount]| -> Vec<String> {
+            fstab_entries(mounts)
+                .unwrap()
+                .split(' ')
+                .map(|entry| entry.split(':').nth(4).unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            opts(&[Mount::ro(&a, "/a").cached(true), Mount::rw(&b, "/b")]),
+            ["immediate,cache", "immediate"]
+        );
+        // A directory the guest reaches through two mounts is cached under
+        // each that says so: the guest keeps a file by its identity, not
+        // its path.
+        assert_eq!(
+            opts(&[
+                Mount::ro(a.join("inner"), "/inner").cached(true),
+                Mount::ro(&a, "/a").cached(true),
+                Mount::rw(&a, "/again"),
+            ]),
+            ["immediate,cache", "immediate,cache", "immediate"]
+        );
+    }
+
+    #[test]
+    fn a_cached_mount_that_is_not_read_only_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        // The fields are public: read-only taken back counts too.
+        let mut taken_back = Mount::ro(dir.path(), "/a").cached(true);
+        taken_back.readonly = false;
+        for mount in [Mount::rw(dir.path(), "/a").cached(true), taken_back] {
+            let err = fstab_entries(&[Mount::rw(dir.path(), "/b"), mount]).unwrap_err();
+            assert!(
+                matches!(&err, Error::MountCached { guest_path } if guest_path == "/a"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("read-only"), "{err}");
+        }
+        assert!(fstab_entries(&[Mount::ro(dir.path(), "/a").cached(true)]).is_ok());
+        assert!(fstab_entries(&[Mount::rw(dir.path(), "/a").cached(false)]).is_ok());
     }
 
     #[test]
