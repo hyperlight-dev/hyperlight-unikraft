@@ -679,6 +679,9 @@ pub(crate) struct Net {
     /// guest can call.  The policy itself can be replaced between steps
     /// ([`Self::set_policy`]); each check takes the one current then.
     policy: Option<Mutex<Arc<NetworkPolicy>>>,
+    /// The policy the sandbox was booted with, which [`Self::reset`] puts
+    /// back with nothing learned: one a run was given lasts for that run.
+    boot_policy: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
     /// Where the guest's TCP listeners are bound, whatever address it
     /// asks for (see [`Self::bind`]); `None` binds them where it asks.
@@ -706,6 +709,7 @@ impl Net {
         }
         Self {
             table: Mutex::new(SocketTable::new()),
+            boot_policy: Some(policy.clone()),
             policy: Some(Mutex::new(Arc::new(policy))),
             listen_ports,
             listen_redirect: None,
@@ -727,6 +731,7 @@ impl Net {
         Self {
             table: Mutex::new(SocketTable::new()),
             policy: None,
+            boot_policy: None,
             listen_ports: None,
             listen_redirect: None,
             async_waiting: AtomicBool::new(false),
@@ -1624,13 +1629,21 @@ impl Net {
         (ready, revents)
     }
 
-    /// Drop every host socket.  Used when the guest state that owned them
-    /// is discarded by an in-place restore; the restored guest re-creates
-    /// the sockets it holds on its resume entry.
+    /// Drop every host socket, and put back the boot policy with nothing
+    /// learned.  Used when the guest state that owned them is discarded by
+    /// an in-place restore; the restored guest re-creates the sockets it
+    /// holds on its resume entry.  A policy set for a run
+    /// ([`Self::set_policy`]) was for the run the restore ends, and the DNS
+    /// answers recorded since boot, before the snapshot too, are dropped,
+    /// so no run is allowed what an earlier one was told: the restored
+    /// guest starts as one booted from the snapshot elsewhere would.
     pub(crate) fn reset(&self) {
         let mut tbl = self.table();
         tbl.sockets.clear();
         drop(tbl);
+        if let (Some(boot), Some(current)) = (&self.boot_policy, &self.policy) {
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(boot.detached());
+        }
         self.waiter.wake();
     }
 
@@ -3145,11 +3158,12 @@ mod tests {
         assert!(!engine.is_pending());
     }
 
-    /// A run's policy replaces the boot one, and starts with nothing
-    /// learned: an answer the guest was given before does not carry over.
+    /// A run's policy replaces the boot one with nothing learned, and a
+    /// reset (a restore) puts the boot one back, again with nothing
+    /// learned: neither destinations nor DNS answers cross a restore.
     #[test]
-    fn a_runs_policy_replaces_the_boot_one_and_learns_afresh() {
-        use crate::net_policy::tests::dns_answer;
+    fn a_runs_policy_lasts_until_reset_and_learns_afresh() {
+        use crate::net_policy::tests::{dns_answer, dns_query};
 
         let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let at_boot: SocketAddr = "203.0.113.9:443".parse().unwrap();
@@ -3174,6 +3188,21 @@ mod tests {
         assert_eq!(net.allow_outbound(&listed, false), Ok(()));
         learn(&net, in_run.ip());
         assert_eq!(net.allow_outbound(&in_run, false), Ok(()));
+
+        net.reset();
+        for gone in [at_boot, in_run, listed] {
+            assert_eq!(
+                net.allow_outbound(&gone, false),
+                Err(errno::EACCES),
+                "{gone}"
+            );
+        }
+        // The boot policy's rules are back: its name may still be asked.
+        assert!(
+            net.policy()
+                .unwrap()
+                .allows_query(&dns_query(&["localhost"]))
+        );
     }
 
     /// A guest without a network gets none from a policy.

@@ -3709,6 +3709,15 @@ impl AppSandbox {
     /// guest right for this host with a `resume` entry, as
     /// [`SandboxBuilder::boot`] does, with this sandbox's mounts.
     ///
+    /// The guest's network goes back to the policy the sandbox was booted
+    /// with, with every DNS answer recorded since boot forgotten, those
+    /// given before the snapshot was taken too: the restored guest starts
+    /// as one booted from the snapshot in another process would, and an
+    /// address it kept in memory (a runtime's DNS cache) must be asked for
+    /// again under an allow list or a filter.  A policy
+    /// [`set_network_policy`](Self::set_network_policy) gave lasts until
+    /// here.  Every connection the guest held ends.
+    ///
     /// The sandbox takes the snapshot's scratch size.  If a resized
     /// snapshot is too small for the kernel, the restore fails, and until a
     /// restore of a snapshot that fits succeeds, guest function calls,
@@ -3809,9 +3818,13 @@ impl AppSandbox {
         self.config.set_env_vars(vars)
     }
 
-    /// Replace the outbound network policy [`SandboxBuilder::network`]
-    /// set: for a sandbox reused across runs, set each run's after the
-    /// [`restore`](Self::restore) that starts it.
+    /// Give the guest an outbound network policy of its own until the next
+    /// [`restore`](Self::restore), in place of the one
+    /// [`SandboxBuilder::network`] set: for a sandbox reused across runs,
+    /// set each run's after the restore that starts it.  The restore puts
+    /// the boot policy back, so a run's policy never reaches the next run;
+    /// boot with an empty [`AllowList`] for a sandbox that reaches nothing
+    /// between runs.
     ///
     /// The sandbox takes `policy` with nothing learned: the DNS answers
     /// recorded under the old policy, or by another sandbox `policy` was
