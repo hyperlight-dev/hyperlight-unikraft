@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+## [v0.22.1]
+
 ### Added
 
 - `AppSandbox::step_until(deadline)`: `step`, but the wait for a host-call completion, timer or socket lasts at most until `deadline`, when it returns `Yield::Blocked` without entering the VM again for the wait (a guest with a network wait to submit may be entered once first, as with `step`). Pending host calls, timers and socket waits are kept, so the sandbox can be stepped again or snapshotted; running out of time does not poison it, as dropping a `step` future under `tokio::time::timeout` does. An embedder that has its own work between steps (taking a command, snapshotting a server parked in `accept()`) had no bounded step since v0.22.0 made `step` async without a timeout.
