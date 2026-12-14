@@ -206,6 +206,30 @@ https.0.write().unwrap().push("files.pythonhosted.org".into());
 
 It is asked the two things the host can tell: `allows_name(name)` for each name in a DNS question, in lower case without the trailing dot, and `allows(&Destination)` for each TCP connect and UDP send (connected or not), with the address, whether the socket is UDP, and `names`, the names whose answers gave the guest that address (recorded as under an allow list: only answers from a resolver the guest may ask, only for names `allows_name` allows; empty for an address the guest did not get from DNS).  Both are asked every time, so a change to what the filter allows applies from the next question, TCP connect or UDP send, without booting again.  Before the filter is asked, loopback, the unspecified address and the metadata addresses are refused and the resolvers an allow list exempts take questions on UDP port 53, as under `AllowList`.  The host sees no further than the address, the port and the names DNS gave the address: the scheme, path and method of what goes over the socket are not visible to a filter, nor which of the sites sharing an address (a CDN, a shared host) the guest talks to.  It runs while the guest is stopped in a host call, so it should answer from memory and must not call into the sandbox; a panic in it counts as a refusal.  `allows_name` is asked again when an answer arrives, before its addresses are credited to the name.  Answers over TCP are not read, so an address the guest learns only that way is not credited to its name.  What a `Filter` records is shared by its clones: give each sandbox its own, made with `Filter::from_arc` from the one filter to share the rules.
 
+### A policy per run
+
+A sandbox reused across runs, restored to one snapshot before each, can give each run a policy of its own with `AppSandbox::set_network_policy`, after the restore that starts the run:
+
+```rust,no_run
+# use std::sync::Arc;
+# use hyperlight_unikraft::{AllowList, AppSandbox, NetworkPolicy, Snapshot};
+# fn next(sandbox: &mut AppSandbox, base: Arc<Snapshot>, hosts: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+sandbox.restore(base)?;
+// Resolved now: a host that no longer resolves fails the run here.
+let list = AllowList::from_hosts(hosts)?;
+sandbox.set_network_policy(NetworkPolicy::AllowList(list))?;
+# Ok(())
+# }
+```
+
+| | What happens |
+|---|---|
+| `set_network_policy` | The policy decides every check from then on.  It starts with nothing learned: DNS answers recorded under the old policy, or by a clone of the new one in another sandbox, allow nothing.  The nameservers of the guest's `resolv.conf` stay exempt. |
+| `restore` | The policy the sandbox was booted with comes back, with nothing learned, so a run's policy and the answers its guest was given never reach the next run.  Answers given before the snapshot are forgotten too, as in a sandbox booted from the snapshot: a guest that kept an address in memory asks DNS again.  Boot with `AllowList::empty()` for a sandbox that reaches nothing between runs. |
+| Connections | A restore ends every connection the guest held.  A TCP connection made before `set_network_policy` without a restore between is not checked again; UDP sends and DNS questions are checked under the new policy, on old sockets too, and a check still waiting on a block-list lookup refuses. |
+
+A sandbox booted without a network gets none this way: `set_network_policy` fails with `Error::NetworkDisabled`.  The listen ports stay as they were.
+
 ### ListenPorts
 
 `ListenPorts` is orthogonal to the outbound policy — it controls which ports the guest may `bind()` for inbound connections:
