@@ -160,8 +160,10 @@ pub struct RunArgs {
     profile: bool,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 
     /// Enable host networking with no policy (all destinations allowed).

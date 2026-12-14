@@ -125,8 +125,10 @@ struct SaveArgs {
     output: PathBuf,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 
     /// Enable host networking with no policy (all destinations allowed).
@@ -195,8 +197,10 @@ struct SnapshotRunArgs {
     profile: bool,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 
     /// Enable host networking with no policy (all destinations allowed).
@@ -266,8 +270,10 @@ struct BenchColdArgs {
     samples: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 }
 
@@ -285,8 +291,10 @@ struct BenchSnapArgs {
     samples: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 }
 
@@ -308,8 +316,10 @@ struct BenchParallelArgs {
     iterations: usize,
 
     /// Mount a host directory into the guest filesystem.
-    /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
-    #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
+    /// Format: HOST:GUEST[:ro[:cache]] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
+    /// `cache`, with `ro`, has the guest keep what it reads of the files (see
+    /// docs/fs.md).
+    #[arg(long = "mount", value_name = "HOST:GUEST[:ro[:cache]]")]
     mounts: Vec<String>,
 }
 
@@ -327,17 +337,27 @@ fn parse_envs(raw: &[String]) -> Result<Vec<(&str, &str)>, String> {
         .collect()
 }
 
-/// Parse `--mount HOST:GUEST[:ro]` strings.  An entry with no `:` is an
-/// error rather than a mount silently left out.
+/// Parse `--mount HOST:GUEST[:ro[:cache]]` strings.  An entry with no `:` is
+/// an error rather than a mount silently left out, and so is one cached
+/// and not read-only.
 fn parse_mounts(raw: &[String]) -> Result<Vec<Mount>, String> {
     raw.iter()
         .map(|m| {
-            parse_mount(m).ok_or_else(|| format!("invalid --mount {m:?}: expected HOST:GUEST[:ro]"))
+            let mount = parse_mount(m).ok_or_else(|| {
+                format!("invalid --mount {m:?}: expected HOST:GUEST[:ro[:cache]]")
+            })?;
+            if mount.cached && !mount.readonly {
+                return Err(format!(
+                    "invalid --mount {m:?}: cache goes with ro only (HOST:GUEST:ro:cache); the \
+                     guest caches only the files of a read-only mount"
+                ));
+            }
+            Ok(mount)
         })
         .collect()
 }
 
-/// One `HOST:GUEST[:ro]` entry, or `None` if it has no `:` to split on.
+/// One `HOST:GUEST[:ro[:cache]]` entry, or `None` if it has no `:` to split on.
 fn parse_mount(m: &str) -> Option<Mount> {
     // On Windows, "C:\foo:/mnt" would split wrong at the drive
     // letter colon.  Detect "X:\" prefix and split after it.
@@ -353,15 +373,24 @@ fn parse_mount(m: &str) -> Option<Mount> {
     } else {
         m.split_once(':')?
     };
-    let (guest, readonly) = match rest.rsplit_once(':') {
-        Some((g, "ro")) => (g, true),
-        _ => (rest, false),
-    };
-    Some(if readonly {
-        Mount::ro(host, guest)
-    } else {
-        Mount::rw(host, guest)
-    })
+    // Options after the guest path, in any order: `ro`, and with it
+    // `cache` to have the guest cache the mount's files (`Mount::cached`).
+    let (mut guest, mut readonly, mut cached) = (rest, false, false);
+    loop {
+        match guest.rsplit_once(':') {
+            Some((g, "ro")) if !readonly => (guest, readonly) = (g, true),
+            Some((g, "cache")) if !cached => (guest, cached) = (g, true),
+            _ => break,
+        }
+    }
+    Some(
+        if readonly {
+            Mount::ro(host, guest)
+        } else {
+            Mount::rw(host, guest)
+        }
+        .cached(cached),
+    )
 }
 
 /// A `--port` value: one port, an inclusive range `LOW-HIGH`, or `all`,
@@ -1372,6 +1401,44 @@ mod tests {
         assert_eq!(mounts[0].host_path, PathBuf::from("/tmp/share"));
         assert_eq!(mounts[0].guest_path, "/mnt/host");
         assert!(!mounts[0].readonly);
+    }
+
+    #[test]
+    fn parse_cached_mounts() {
+        let mounts = parse_mounts(&[
+            "/d:/mnt/b:ro:cache".into(),
+            "/d:/mnt/c:cache:ro".into(),
+            "/d:/mnt/d:ro".into(),
+            "/d:/mnt/e:cache:ro:cache".into(),
+        ])
+        .unwrap();
+        let seen: Vec<_> = mounts
+            .iter()
+            .map(|m| (m.guest_path.as_str(), m.readonly, m.cached))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("/mnt/b", true, true),
+                ("/mnt/c", true, true),
+                ("/mnt/d", true, false),
+                // An option is taken once: the rest is the path.
+                ("/mnt/e:cache", true, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mounts_rejects_cache_without_ro() {
+        for raw in [
+            "/d:/mnt/a:cache",
+            "/d:/mnt/a:cache:cache",
+            r"C:\d:/mnt/a:cache",
+        ] {
+            let err = parse_mounts(&[raw.into()]).unwrap_err();
+            assert!(err.contains("cache goes with ro only"), "{raw}: {err}");
+            assert!(err.contains(&format!("{raw:?}")), "{raw}: {err}");
+        }
     }
 
     #[test]
