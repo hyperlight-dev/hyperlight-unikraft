@@ -1299,3 +1299,111 @@ async fn go_counter_entry_survives_checkpoint_restore() {
         restored.drain_output()
     );
 }
+
+/// `step_until` gives up a wait at its deadline without poisoning the
+/// sandbox: a server parked in `accept()` with nothing to wake it comes back
+/// `Blocked` on time, can be snapshotted, and still serves the connection
+/// that arrives later, as does a sandbox restored from that snapshot.
+#[tokio::test]
+async fn python_step_until_returns_at_the_deadline_and_keeps_the_sandbox() {
+    init_logs();
+    const PORT: u16 = 18097;
+    let rootfs = common::require_rootfs("python");
+    let mut sandbox = SandboxBuilder::from_initrd(&rootfs)
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::from_ports([PORT]))
+        .boot()
+        .expect("boot");
+    sandbox
+        .run(format!(
+            "import socket\n\
+             s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+             s.bind(('0.0.0.0', {PORT})); s.listen(1)"
+        ))
+        .await
+        .expect("socket setup");
+    sandbox
+        .submit("c, _ = s.accept(); c.sendall(b'hi'); c.close()")
+        .expect("submit");
+
+    // The first steps may deliver the accept's own setup; after that nothing
+    // can wake the guest, and every bounded step ends at its deadline.
+    let mut settled = 0;
+    while settled < 3 {
+        let t = Instant::now();
+        let y = sandbox
+            .step_until(Instant::now() + Duration::from_millis(50))
+            .await
+            .expect("bounded step");
+        let took = t.elapsed();
+        eprintln!("step_until: {y:?} after {took:?}");
+        assert_eq!(y, Yield::Blocked { until: None });
+        if took >= Duration::from_millis(45) {
+            break;
+        }
+        settled += 1;
+    }
+    assert!(settled < 3, "the guest never settled into accept()");
+    for _ in 0..3 {
+        let t = Instant::now();
+        let y = sandbox
+            .step_until(Instant::now() + Duration::from_millis(50))
+            .await
+            .expect("bounded step");
+        assert_eq!(y, Yield::Blocked { until: None });
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(45) && took < Duration::from_secs(2),
+            "bounded step took {took:?}"
+        );
+    }
+
+    // Not poisoned: it snapshots with the accept still pending.
+    let dir = common::temp_dir("step-until");
+    sandbox
+        .snapshot_to(dir.path())
+        .expect("snapshot after a bounded step");
+
+    // And it serves the connection that comes later.
+    let mut client = TcpStream::connect(("127.0.0.1", PORT)).expect("connect");
+    let t = Instant::now();
+    loop {
+        let y = sandbox
+            .step_until(Instant::now() + Duration::from_millis(50))
+            .await
+            .expect("step");
+        if y == Yield::CallDone {
+            break;
+        }
+        assert!(t.elapsed() < MAX_WALL, "the server never answered");
+    }
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).expect("read");
+    assert_eq!(reply, b"hi");
+    drop(sandbox);
+
+    // The snapshot taken between bounded steps restores and serves too.
+    let mut restored = restore_from(dir.path())
+        .network(NetworkPolicy::AllowAll)
+        .listen_ports(ListenPorts::from_ports([PORT]))
+        .boot()
+        .expect("restore");
+    let mut client = TcpStream::connect(("127.0.0.1", PORT)).expect("connect restored");
+    let t = Instant::now();
+    loop {
+        match restored
+            .step_until(Instant::now() + Duration::from_millis(50))
+            .await
+            .expect("step restored")
+        {
+            Yield::CallDone => break,
+            Yield::Blocked { .. } => {}
+            other => panic!("restored server: {other:?}"),
+        }
+        assert!(t.elapsed() < MAX_WALL, "the restored server never answered");
+    }
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).expect("read restored");
+    assert_eq!(reply, b"hi");
+}

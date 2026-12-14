@@ -3319,17 +3319,42 @@ impl AppSandbox {
     /// Cancelling it with `tokio::time::timeout` poisons the sandbox; it is not
     /// a bounded probe. Keep the future alive to wait again without cancellation.
     pub async fn step(&mut self) -> Result<Yield> {
+        self.step_inner_guarded(None).await
+    }
+
+    /// [`step`](Self::step), but give up waiting at `deadline`.
+    ///
+    /// The wait for the guest to become runnable lasts at most until
+    /// `deadline`: if nothing wakes the guest by then, this returns
+    /// [`Yield::Blocked`] with `until` the guest's next timer, without
+    /// entering the VM again for the wait (a guest with a network wait to
+    /// submit may be entered once first, as [`step`](Self::step) does).
+    /// Pending host calls, timers and socket waits are kept, so the sandbox
+    /// can be stepped again or snapshotted: running out of time is not
+    /// cancellation and does not poison it. This is the bounded probe
+    /// `tokio::time::timeout` around [`step`](Self::step) is not, for an
+    /// embedder that has work of its own between steps.
+    ///
+    /// The deadline bounds only the wait: a VM entry that has started runs
+    /// to its next boundary (use [`interrupt_handle`](Self::interrupt_handle)
+    /// to stop a guest that does not yield). Dropping the future before it
+    /// completes poisons the sandbox, as for [`step`](Self::step).
+    pub async fn step_until(&mut self, deadline: std::time::Instant) -> Result<Yield> {
+        self.step_inner_guarded(Some(deadline)).await
+    }
+
+    async fn step_inner_guarded(&mut self, deadline: Option<std::time::Instant>) -> Result<Yield> {
         self.check_ready()?;
         let mut drive = AsyncDriveDropGuard {
             sandbox: self,
             finished: false,
         };
-        let result = drive.sandbox.step_inner().await;
+        let result = drive.sandbox.step_inner(deadline).await;
         drive.finished = result.is_ok();
         result
     }
 
-    async fn step_inner(&mut self) -> Result<Yield> {
+    async fn step_inner(&mut self, deadline: Option<std::time::Instant>) -> Result<Yield> {
         use futures::future::poll_fn;
 
         if let Some(y) = self.pending.take() {
@@ -3367,10 +3392,26 @@ impl AppSandbox {
             }
             return Ok(Yield::Blocked { until: None });
         }
-        let completed = poll_fn(|cx| self.async_calls.poll_batch(cx))
-            .await
-            .map_err(Error::Wait)?
-            == async_calls::Wake::Calls;
+        // Waiting holds no state outside `async_calls`: a completion is moved
+        // into the batch only when poll_batch returns Ready, so giving up the
+        // wait at `deadline` loses nothing and the sandbox stays usable.
+        let woke = {
+            let wait = poll_fn(|cx| self.async_calls.poll_batch(cx));
+            match deadline {
+                None => Some(wait.await),
+                Some(deadline) => {
+                    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), wait)
+                        .await
+                        .ok()
+                }
+            }
+        };
+        let Some(woke) = woke else {
+            return Ok(Yield::Blocked {
+                until: self.config.next_wakeup_at(),
+            });
+        };
+        let completed = woke.map_err(Error::Wait)? == async_calls::Wake::Calls;
         let result = if completed {
             self.config.enter(
                 &mut self.sandbox,
