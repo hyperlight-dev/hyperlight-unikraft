@@ -4,6 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- `AppSandbox::set_network_policy` gives a sandbox reused across restores a policy per run (#368): set after the restore that starts a run, it decides that run's connects, sends and DNS questions, with nothing learned from earlier runs, and `Error::NetworkDisabled` for a sandbox booted without a network.
+
+### Changed
+
+- `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
+
 ## [v0.22.1]
 
 ### Added

@@ -676,8 +676,12 @@ pub(crate) struct Net {
     /// `None` when the guest has no network: `socket()` is refused, so
     /// nothing else can happen.  The `net_*` functions exist all the same,
     /// since a restore must offer every host function the snapshot's
-    /// guest can call.
-    policy: Option<NetworkPolicy>,
+    /// guest can call.  The policy itself can be replaced between steps
+    /// ([`Self::set_policy`]); each check takes the one current then.
+    policy: Option<Mutex<Arc<NetworkPolicy>>>,
+    /// The policy the sandbox was booted with, which [`Self::reset`] puts
+    /// back with nothing learned: one a run was given lasts for that run.
+    boot_policy: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
     /// Where the guest's TCP listeners are bound, whatever address it
     /// asks for (see [`Self::bind`]); `None` binds them where it asks.
@@ -705,7 +709,8 @@ impl Net {
         }
         Self {
             table: Mutex::new(SocketTable::new()),
-            policy: Some(policy),
+            boot_policy: Some(policy.clone()),
+            policy: Some(Mutex::new(Arc::new(policy))),
             listen_ports,
             listen_redirect: None,
             async_waiting: AtomicBool::new(false),
@@ -726,11 +731,31 @@ impl Net {
         Self {
             table: Mutex::new(SocketTable::new()),
             policy: None,
+            boot_policy: None,
             listen_ports: None,
             listen_redirect: None,
             async_waiting: AtomicBool::new(false),
             waiter: futures::task::AtomicWaker::new(),
         }
+    }
+
+    /// The policy in force, `None` when the guest has no network.
+    fn policy(&self) -> Option<Arc<NetworkPolicy>> {
+        let policy = self.policy.as_ref()?;
+        Some(policy.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Put `policy` in force from the next check on.  False, and nothing
+    /// changes, when the guest has no network: its `net_*` functions were
+    /// registered to refuse, and a policy cannot give it one.  A check
+    /// deferred under the old policy ([`Self::authorized_reply`]) refuses
+    /// when it completes, so nothing it allowed outlives it.
+    pub(crate) fn set_policy(&self, policy: NetworkPolicy) -> bool {
+        let Some(current) = &self.policy else {
+            return false;
+        };
+        *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(policy);
+        true
     }
 
     fn table(&self) -> MutexGuard<'_, SocketTable> {
@@ -770,7 +795,7 @@ impl Net {
 
     /// Outbound policy (TCP connect, UDP send/sendto).
     fn allow_outbound(&self, addr: &SocketAddr, udp: bool) -> Res<()> {
-        let Some(policy) = &self.policy else {
+        let Some(policy) = self.policy() else {
             return Err(errno::EACCES);
         };
         let allowed = match policy.allows_now(addr, udp) {
@@ -790,7 +815,7 @@ impl Net {
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
         operation: impl FnOnce(&Self) -> i32 + Send + 'static,
     ) -> Vec<u8> {
-        let Some(policy) = &self.policy else {
+        let Some(policy) = self.policy() else {
             return int_reply(-errno::EACCES);
         };
         let allowed = policy.allows_now(&addr, udp);
@@ -801,10 +826,12 @@ impl Net {
                 -errno::EACCES
             });
         }
-        let policy = policy.clone();
         let net = self.clone();
         let reply = async move {
-            int_reply(if policy.allows_async(&addr, udp).await {
+            // A policy replaced while the lookup ran is not the one to
+            // obey: refuse, and let the guest try again under the new one.
+            let current = |net: &Self| net.policy().is_some_and(|p| Arc::ptr_eq(&p, &policy));
+            int_reply(if policy.allows_async(&addr, udp).await && current(&net) {
                 operation(&net)
             } else {
                 -errno::EACCES
@@ -1218,8 +1245,7 @@ impl Net {
     fn send_allowed(&self, fd: i32, data: &[u8], meta: SockMeta) -> Res<usize> {
         if meta.peer.is_some_and(|p| p.port() == 53)
             && !self
-                .policy
-                .as_ref()
+                .policy()
                 .is_some_and(|p| p.allows_query(dns_message(data, meta.udp)))
         {
             return Err(errno::EACCES);
@@ -1262,8 +1288,7 @@ impl Net {
         // A DNS question sent unconnected: the same name check as `send`.
         if addr.port() == 53
             && !self
-                .policy
-                .as_ref()
+                .policy()
                 .is_some_and(|p| p.allows_query(dns_message(data, udp)))
         {
             return Err(errno::EACCES);
@@ -1335,7 +1360,7 @@ impl Net {
         buf.truncate(n);
         // A DNS answer: under an allow list, the addresses it gives for a
         // listed name are recorded, so the connect that follows is known.
-        if let (Some(src), Some(policy)) = (from, &self.policy) {
+        if let (Some(src), Some(policy)) = (from, self.policy()) {
             policy.learn_from_dns_answer(src, &buf);
         }
         Ok((buf, from))
@@ -1604,13 +1629,21 @@ impl Net {
         (ready, revents)
     }
 
-    /// Drop every host socket.  Used when the guest state that owned them
-    /// is discarded by an in-place restore; the restored guest re-creates
-    /// the sockets it holds on its resume entry.
+    /// Drop every host socket, and put back the boot policy with nothing
+    /// learned.  Used when the guest state that owned them is discarded by
+    /// an in-place restore; the restored guest re-creates the sockets it
+    /// holds on its resume entry.  A policy set for a run
+    /// ([`Self::set_policy`]) was for the run the restore ends, and the DNS
+    /// answers recorded since boot, before the snapshot too, are dropped,
+    /// so no run is allowed what an earlier one was told: the restored
+    /// guest starts as one booted from the snapshot elsewhere would.
     pub(crate) fn reset(&self) {
         let mut tbl = self.table();
         tbl.sockets.clear();
         drop(tbl);
+        if let (Some(boot), Some(current)) = (&self.boot_policy, &self.policy) {
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(boot.detached());
+        }
         self.waiter.wake();
     }
 
@@ -3123,6 +3156,96 @@ mod tests {
             }
         }
         assert!(!engine.is_pending());
+    }
+
+    /// A run's policy replaces the boot one with nothing learned, and a
+    /// reset (a restore) puts the boot one back, again with nothing
+    /// learned: neither destinations nor DNS answers cross a restore.
+    #[test]
+    fn a_runs_policy_lasts_until_reset_and_learns_afresh() {
+        use crate::net_policy::tests::{dns_answer, dns_query};
+
+        let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let at_boot: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let in_run: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let listed: SocketAddr = "192.0.2.7:80".parse().unwrap();
+        let learn = |net: &Net, ip| {
+            net.policy()
+                .unwrap()
+                .learn_from_dns_answer(resolver, &dns_answer("localhost", ip))
+        };
+        let net = Net::new(
+            NetworkPolicy::AllowList(AllowList::from_hosts(&["localhost"]).unwrap()),
+            None,
+        );
+        learn(&net, at_boot.ip());
+        assert_eq!(net.allow_outbound(&at_boot, false), Ok(()));
+        assert_eq!(net.allow_outbound(&listed, false), Err(errno::EACCES));
+
+        let run = AllowList::from_hosts(&["localhost", "192.0.2.7"]).unwrap();
+        assert!(net.set_policy(NetworkPolicy::AllowList(run).detached()));
+        assert_eq!(net.allow_outbound(&at_boot, false), Err(errno::EACCES));
+        assert_eq!(net.allow_outbound(&listed, false), Ok(()));
+        learn(&net, in_run.ip());
+        assert_eq!(net.allow_outbound(&in_run, false), Ok(()));
+
+        net.reset();
+        for gone in [at_boot, in_run, listed] {
+            assert_eq!(
+                net.allow_outbound(&gone, false),
+                Err(errno::EACCES),
+                "{gone}"
+            );
+        }
+        // The boot policy's rules are back: its name may still be asked.
+        assert!(
+            net.policy()
+                .unwrap()
+                .allows_query(&dns_query(&["localhost"]))
+        );
+    }
+
+    /// A guest without a network gets none from a policy.
+    #[test]
+    fn a_disabled_network_takes_no_policy() {
+        let net = Net::disabled();
+        assert!(!net.set_policy(NetworkPolicy::AllowAll));
+        assert!(net.policy().is_none());
+        net.reset();
+        assert!(net.policy().is_none());
+    }
+
+    /// A check deferred for a block-list lookup refuses if the policy was
+    /// replaced while it waited, even when the old policy would allow it.
+    #[tokio::test]
+    async fn a_deferred_check_refuses_once_its_policy_is_replaced() {
+        use crate::net_policy::BlockList;
+        let net = Arc::new(Net::new(
+            NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
+            None,
+        ));
+        let addr = "192.0.2.1:9".parse().unwrap();
+        let mut engine = PendingCalls::default();
+        engine.inbox.lock().unwrap().negotiated = true;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called = calls.clone();
+        let reply = net.authorized_reply(addr, true, &engine.inbox, move |_| {
+            called.fetch_add(1, Ordering::Relaxed);
+            42
+        });
+        assert_eq!(reply[0], 2);
+        assert!(net.set_policy(NetworkPolicy::AllowAll));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| engine.poll_batch(cx)))
+                .await
+                .unwrap()
+                .unwrap(),
+            Wake::Calls
+        );
+        let batch = engine.take_batch();
+        assert_eq!(&batch[20..], int_reply(-errno::EACCES));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        engine.delivered();
     }
 
     #[tokio::test]

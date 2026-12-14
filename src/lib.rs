@@ -184,6 +184,12 @@ pub enum Error {
     /// hands it over as bytes.
     #[error("the call's result is not UTF-8 text")]
     ResultNotText,
+
+    /// [`AppSandbox::set_network_policy`] on a sandbox booted without a
+    /// network: give it one with [`SandboxBuilder::network`] (an empty
+    /// [`AllowList`] reaches nothing until a policy replaces it).
+    #[error("the sandbox was booted without a network, so no policy can give it one")]
+    NetworkDisabled,
     /// The script of an [`Exec::File`] could not be read.
     #[error("failed to read script {}: {source}", path.display())]
     Script {
@@ -3703,6 +3709,15 @@ impl AppSandbox {
     /// guest right for this host with a `resume` entry, as
     /// [`SandboxBuilder::boot`] does, with this sandbox's mounts.
     ///
+    /// The guest's network goes back to the policy the sandbox was booted
+    /// with, with every DNS answer recorded since boot forgotten, those
+    /// given before the snapshot was taken too: the restored guest starts
+    /// as one booted from the snapshot in another process would, and an
+    /// address it kept in memory (a runtime's DNS cache) must be asked for
+    /// again under an allow list or a filter.  A policy
+    /// [`set_network_policy`](Self::set_network_policy) gave lasts until
+    /// here.  Every connection the guest held ends.
+    ///
     /// The sandbox takes the snapshot's scratch size.  If a resized
     /// snapshot is too small for the kernel, the restore fails, and until a
     /// restore of a snapshot that fits succeeds, guest function calls,
@@ -3801,6 +3816,47 @@ impl AppSandbox {
     /// Set guest environment variables for the next call.
     pub fn set_env_vars(&self, vars: &[(&str, &str)]) {
         self.config.set_env_vars(vars)
+    }
+
+    /// Give the guest an outbound network policy of its own until the next
+    /// [`restore`](Self::restore), in place of the one
+    /// [`SandboxBuilder::network`] set: for a sandbox reused across runs,
+    /// set each run's after the restore that starts it.  The restore puts
+    /// the boot policy back, so a run's policy never reaches the next run;
+    /// boot with an empty [`AllowList`] for a sandbox that reaches nothing
+    /// between runs.
+    ///
+    /// The sandbox takes `policy` with nothing learned: the DNS answers
+    /// recorded under the old policy, or by another sandbox `policy` was
+    /// cloned for, allow nothing under it.  An [`AllowList`] built for the
+    /// run with [`AllowList::from_hosts`] resolves its hosts then, and fails
+    /// for one that no longer resolves, so an address a host had before is
+    /// refused unless it still has it.  The nameservers of the guest's
+    /// [`resolv_conf`](SandboxBuilder::resolv_conf) stay exempt, as at boot.
+    ///
+    /// The policy decides every check from now on: each TCP connect, UDP
+    /// send and DNS question, on sockets old and new.  A TCP connection
+    /// already made is not checked again; a restore ends every one the
+    /// guest held, so a policy set between a restore and the next run
+    /// governs all of that run's traffic.  A check still waiting on a
+    /// block-list lookup refuses.
+    ///
+    /// Fails with [`Error::NetworkDisabled`] if the sandbox was booted
+    /// without a network ([`SandboxBuilder::network`] or
+    /// [`SandboxBuilder::listen_ports`]).  The listen ports stay as they were.
+    pub fn set_network_policy(&mut self, policy: NetworkPolicy) -> Result<()> {
+        let Some(net) = &self.config.net else {
+            return Err(Error::NetworkDisabled);
+        };
+        let policy = policy.detached();
+        let resolv_conf = self.config.resolv_conf.lock().unwrap().clone();
+        if !resolv_conf.is_empty() {
+            policy.exempt_resolvers(net_policy::resolv_conf_nameservers(&resolv_conf));
+        }
+        // A sandbox with a `Net` was booted with a policy to replace.
+        let replaced = net.set_policy(policy);
+        debug_assert!(replaced);
+        Ok(())
     }
 
     /// A handle that can break an entry in progress from another thread

@@ -211,6 +211,32 @@ impl NetworkPolicy {
         }
     }
 
+    /// This policy with nothing learned: the same rules, with the DNS
+    /// answers recorded so far and the resolvers exempted so far held apart
+    /// from the original's, so neither sees what the other learns from now
+    /// on.  A clone shares them, which an embedder that hands one list to
+    /// several guests may not expect; a sandbox given a new policy between
+    /// runs takes it this way, so one run's answers cannot open the next
+    /// run's destinations.  A [`Filter`] keeps the embedder's
+    /// [`NetworkFilter`], which is meant to be shared.
+    pub(crate) fn detached(&self) -> Self {
+        match self {
+            Self::AllowAll => Self::AllowAll,
+            Self::AllowList(al) => Self::AllowList(AllowList {
+                allowed_ips: al.allowed_ips.clone(),
+                hostnames: al.hostnames.clone(),
+                learned_ips: Arc::default(),
+                resolvers: al.resolvers.detached(),
+            }),
+            Self::BlockList(bl) => Self::BlockList(bl.clone()),
+            Self::Filter(f) => Self::Filter(Filter {
+                filter: f.filter.clone(),
+                learned: Arc::default(),
+                resolvers: f.resolvers.detached(),
+            }),
+        }
+    }
+
     /// Also let the guest ask DNS of `ips`, the nameservers of the
     /// `resolv.conf` it was given, under the policies that limit which
     /// resolvers it may ask.
@@ -413,6 +439,12 @@ impl AllowList {
 struct Resolvers(Arc<Mutex<HashSet<IpAddr>>>);
 
 impl Resolvers {
+    /// A copy of the exempted resolvers that no longer shares them.
+    fn detached(&self) -> Self {
+        let given = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Self(Arc::new(Mutex::new(given)))
+    }
+
     fn extend(&self, ips: impl IntoIterator<Item = IpAddr>) {
         if let Ok(mut resolvers) = self.0.lock() {
             resolvers.extend(ips.into_iter().map(canonical));
@@ -949,7 +981,7 @@ fn dns_read_name(data: &[u8], pos: &mut usize) -> Option<String> {
 // ── Tests ──────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use super::*;
@@ -1081,7 +1113,7 @@ mod tests {
     }
 
     /// A DNS query for `names`, as a resolver would send it.
-    fn dns_query(names: &[&str]) -> Vec<u8> {
+    pub(crate) fn dns_query(names: &[&str]) -> Vec<u8> {
         let mut m = vec![
             0x12,
             0x34,
@@ -1107,7 +1139,7 @@ mod tests {
     }
 
     /// A DNS answer saying `name` is `ip`.
-    fn dns_answer(name: &str, ip: IpAddr) -> Vec<u8> {
+    pub(crate) fn dns_answer(name: &str, ip: IpAddr) -> Vec<u8> {
         let mut m = dns_query(&[name]);
         m[2] = 0x81;
         m[3] = 0x80;
@@ -1187,6 +1219,46 @@ mod tests {
         let bl = NetworkPolicy::BlockList(BlockList::from_hosts(&["1.2.3.4"]).unwrap());
         bl.learn_from_dns_answer(resolver, &dns_answer("localhost", told.ip()));
         assert!(bl.allows_async(&told, false).await);
+    }
+
+    /// A detached policy keeps the rules and the exempted resolvers, and
+    /// shares no learned answers with the original, either way.
+    #[tokio::test]
+    async fn detached_policies_learn_apart() {
+        let resolver: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let given: IpAddr = "192.0.2.53".parse().unwrap();
+        let told: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let later: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let filter = Filter::from_arc(name_and_port("localhost", 443, None));
+        for original in [
+            NetworkPolicy::AllowList(AllowList::from_hosts(&["localhost", "192.0.2.7"]).unwrap()),
+            NetworkPolicy::Filter(filter),
+        ] {
+            original.exempt_resolvers(vec![given]);
+            original.learn_from_dns_answer(resolver, &dns_answer("localhost", told.ip()));
+            assert!(original.allows_async(&told, false).await);
+
+            let copy = original.detached();
+            assert!(!copy.allows_async(&told, false).await, "{copy:?}");
+            assert!(copy.allows_query(&dns_query(&["localhost"])));
+            assert!(copy.allows_async(&SocketAddr::new(given, 53), true).await);
+            if let NetworkPolicy::AllowList(_) = copy {
+                assert!(
+                    copy.allows_async(&"192.0.2.7:80".parse().unwrap(), false)
+                        .await
+                );
+            }
+            // What the copy learns stays the copy's, and the other way.
+            copy.learn_from_dns_answer(resolver, &dns_answer("localhost", later.ip()));
+            assert!(copy.allows_async(&later, false).await);
+            assert!(!original.allows_async(&later, false).await);
+            copy.exempt_resolvers(vec!["192.0.2.54".parse().unwrap()]);
+            assert!(
+                !original
+                    .allows_async(&"192.0.2.54:53".parse().unwrap(), true)
+                    .await
+            );
+        }
     }
 
     /// A block list refuses what a blocked name resolves to now, for the
