@@ -4,6 +4,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- A `cache` option on read-only host mounts (`--mount HOST:GUEST:ro:cache`, `Mount::ro(..).cached(true)`), off by default, for programs that read files in small pieces again and again. A read of a file on a host mount is a host call, about 20 µs whatever its size; on a cached mount a read of 32 KiB or less fetches the whole 64 KiB piece of the file it falls in, the guest keeps it (a read of more than 4 KiB: from the second time the piece is asked for; the first time it is only read ahead), and the reads that fall in it afterwards are copies inside the guest with no VM exit. The cache is the guest kernel's own memory (at most 64 MiB and a quarter of what the guest has free, a piece taking only the pages its data covers, the pieces used longest ago dropped first), so it works the same on every hypervisor and architecture. `cache` goes with `ro` only: a cached writable mount is refused (`Error::MountCached`), and writes on every other mount make the same host calls as before. A file is cached by its identity (made by the host from its device and inode numbers, which the guest does not learn), so it is one file under each of its names. A change to a cached file (by the host, another process, or the guest through a writable mount of the same directory) is seen at the next open of the file or the next read of a part not held; until then a descriptor already open reads what is held of the file as it was, and never another file's bytes. A file changed in the last two seconds is not cached. A program that needs the memory gets it back from the cache before an allocation fails. The cache is dropped before a snapshot is taken and when a guest resumes from one. A mount served by a backend is not cached, and nothing is on a Windows host. See [`docs/fs.md`](docs/fs.md#cached-files).
+
 ## [v0.22.0]
 
 ### Added
