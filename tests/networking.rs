@@ -663,6 +663,169 @@ async fn net_policy_blocklist_by_name_end_to_end() {
     assert!(out.contains("other address connected"), "{out:?}");
 }
 
+/// Defines `probe(host, port)`: "refused" when the policy refuses the
+/// connect (EACCES), "unresolved" when a name does not resolve (a refused
+/// DNS question among them: `gaierror` is an `OSError`, and would
+/// otherwise count as passed with no connect tried), "passed" whatever
+/// else happens.
+const PROBE: &str = r#"
+import errno, socket
+def probe(host, port):
+    s = socket.socket()
+    s.settimeout(5)
+    try:
+        s.connect((host, port))
+        return 'passed'
+    except socket.gaierror:
+        return 'unresolved'
+    except OSError as e:
+        return 'refused' if e.errno == errno.EACCES else 'passed'
+    finally:
+        s.close()
+"#;
+
+async fn probe(sandbox: &mut AppSandbox, host: &str, port: u16) -> String {
+    sandbox
+        .run(format!(
+            "{PROBE}
+print(probe('{host}', {port}))"
+        ))
+        .await
+        .unwrap();
+    sandbox.drain_output().trim().to_string()
+}
+
+/// A sandbox reused across runs gives each run its own policy: what one
+/// run's policy lists is reachable in that run only, as the restore that
+/// starts the next puts the boot policy back.  A run whose list cannot be
+/// built, because a host no longer resolves, keeps the boot policy, so it
+/// reaches nothing.  Uses the host's own address on a port nothing listens
+/// on, as `net_policy_allowlist_permits` does.
+#[tokio::test]
+async fn net_policy_set_for_a_run_does_not_cross_a_restore() {
+    let ip = host_ip();
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowList(AllowList::empty()))
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    let base = sandbox.snapshot().unwrap();
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "refused");
+
+    let run = AllowList::from_hosts(&[ip.as_str()]).unwrap();
+    sandbox
+        .set_network_policy(NetworkPolicy::AllowList(run))
+        .unwrap();
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "passed");
+
+    // The next run's target is gone: its list fails to build, and the run
+    // keeps the boot policy, so nothing the last run could reach is.
+    sandbox.restore(base.clone()).unwrap();
+    assert!(AllowList::from_hosts(&[ip.as_str(), "gone.invalid"]).is_err());
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "refused");
+
+    // A policy listing something else does not reach the last run's.
+    sandbox.restore(base).unwrap();
+    let other = AllowList::from_hosts(&["192.0.2.1"]).unwrap();
+    sandbox
+        .set_network_policy(NetworkPolicy::AllowList(other))
+        .unwrap();
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "refused");
+}
+
+/// A run's policy, like the boot one, lets the guest ask the nameservers
+/// of the `resolv.conf` it was given about a listed name.  The nameserver
+/// is a documentation address nothing answers at: the question is sent or
+/// refused, which is all the guest can tell.
+#[tokio::test]
+async fn net_policy_set_for_a_run_keeps_the_resolv_conf_nameservers() {
+    const ASK: &str = r#"
+import errno, socket, struct
+def ask(name, server):
+    q = struct.pack('>HHHHHH', 1, 0x100, 1, 0, 0, 0)
+    q += b''.join(bytes([len(p)]) + p.encode() for p in name.split('.')) + b'\0'
+    q += struct.pack('>HH', 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(q, (server, 53))
+        return 'sent'
+    except OSError as e:
+        return 'refused' if e.errno == errno.EACCES else repr(e)
+    finally:
+        s.close()
+"#;
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowList(AllowList::empty()))
+        .resolv_conf("nameserver 192.0.2.53\n")
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    let listed = AllowList::from_hosts(&["localhost"]).unwrap();
+    sandbox
+        .set_network_policy(NetworkPolicy::AllowList(listed))
+        .unwrap();
+    sandbox
+        .run(format!(
+            "{ASK}\nprint(ask('localhost', '192.0.2.53'), ask('localhost', '192.0.2.54'))"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sandbox.drain_output().trim(), "sent refused");
+}
+
+/// A sandbox booted without a network gets none from a policy.
+#[tokio::test]
+async fn net_policy_cannot_be_set_without_a_network() {
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .boot()
+        .unwrap();
+    assert!(matches!(
+        sandbox.set_network_policy(NetworkPolicy::AllowAll),
+        Err(hyperlight_unikraft::Error::NetworkDisabled)
+    ));
+}
+
+/// The DNS answers a guest was given in one run allow nothing in the next.
+/// A filter allows an address only by the names DNS gave it, so a guest
+/// that connects to an address it was told in an earlier run, without
+/// asking again, is refused: after a restore under the boot policy, and
+/// under a clone of the policy that learned it, which shares what it
+/// learned; asking again reaches it.  Needs the internet.
+#[tokio::test]
+async fn net_policy_dns_answers_do_not_cross_a_restore() {
+    let filter = std::sync::Arc::new(OneNameOnePort {
+        name: "example.com",
+        port: 80,
+        on: true.into(),
+    });
+    let policy = NetworkPolicy::Filter(Filter::from_arc(filter));
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(policy.clone())
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    let base = sandbox.snapshot().unwrap();
+    sandbox
+        .run("import socket\nprint(socket.gethostbyname('example.com'))")
+        .await
+        .unwrap();
+    let told = sandbox.drain_output().trim().to_string();
+    assert!(told.parse::<std::net::Ipv4Addr>().is_ok(), "{told:?}");
+    assert_eq!(probe(&mut sandbox, &told, 80).await, "passed");
+
+    sandbox.restore(base.clone()).unwrap();
+    assert_eq!(probe(&mut sandbox, &told, 80).await, "refused");
+
+    sandbox.restore(base).unwrap();
+    sandbox.set_network_policy(policy).unwrap();
+    assert_eq!(probe(&mut sandbox, &told, 80).await, "refused");
+    assert_eq!(probe(&mut sandbox, "example.com", 80).await, "passed");
+}
+
 /// glibc's getaddrinfo() sorts a dual-stack answer by probing every
 /// candidate through one IPv6 UDP socket, disconnecting it with an
 /// AF_UNSPEC connect in between.  A passive lookup, what `http.server`
