@@ -3,8 +3,15 @@
 FROM ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 
 # gcc-aarch64-linux-gnu cross-builds the arm64 kernel.
+# The toolchain comes from a fixed Ubuntu archive snapshot: noble-updates
+# moves gcc-13 and binutils on, and a newer one builds a different binary
+# than the committed kernels. ca-certificates comes first, for the snapshot's
+# https; it does not touch what is built.
+ARG APT_SNAPSHOT=20261209T000000Z
 RUN apt-get update -q && \
-    apt-get install -y --no-install-recommends \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    apt-get update -q --snapshot "$APT_SNAPSHOT" && \
+    apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" \
         build-essential bison flex libncurses-dev python3 make \
         gcc-aarch64-linux-gnu && \
     rm -rf /var/lib/apt/lists/*
