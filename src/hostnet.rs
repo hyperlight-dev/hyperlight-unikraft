@@ -709,7 +709,10 @@ impl Net {
         }
         Self {
             table: Mutex::new(SocketTable::new()),
-            boot_policy: Some(policy.clone()),
+            // Detached, so the first run's learning and what the embedder
+            // later does through a clone of `policy` (exempting resolvers)
+            // never reach a restore.
+            boot_policy: Some(policy.detached()),
             policy: Some(Mutex::new(Arc::new(policy))),
             listen_ports,
             listen_redirect: None,
@@ -3206,6 +3209,19 @@ mod tests {
                 .unwrap()
                 .allows_query(&dns_query(&["localhost"]))
         );
+    }
+
+    /// The boot policy a restore puts back is the one the sandbox was
+    /// booted with, not what the embedder does later through a clone of it.
+    #[test]
+    fn a_restore_ignores_changes_made_through_a_clone_of_the_boot_policy() {
+        let extra: SocketAddr = "192.0.2.54:53".parse().unwrap();
+        let list = AllowList::from_hosts(&["localhost"]).unwrap();
+        let embedders = list.clone();
+        let net = Net::new(NetworkPolicy::AllowList(list), None);
+        embedders.exempt_resolvers([extra.ip()]);
+        net.reset();
+        assert_eq!(net.allow_outbound(&extra, true), Err(errno::EACCES));
     }
 
     /// A guest without a network gets none from a policy.
