@@ -775,6 +775,54 @@ def ask(name, server):
     assert_eq!(sandbox.drain_output().trim(), "sent refused");
 }
 
+/// Without a restore between, a DNS answer the guest reads after its
+/// policy was replaced, to a question asked before, teaches the new policy
+/// nothing: under a filter, the address it gives stays unreachable until
+/// the guest asks again.  Needs the internet (a question to 8.8.8.8).
+#[tokio::test]
+async fn net_policy_set_between_question_and_answer_learns_nothing() {
+    const ASK: &str = r#"
+import socket, struct, time
+q = struct.pack('>HHHHHH', 0x3638, 0x100, 1, 0, 0, 0)
+q += b''.join(bytes([len(p)]) + p.encode() for p in 'example.com'.split('.')) + b'\0'
+q += struct.pack('>HH', 1, 1)
+dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+dns.sendto(q, ('8.8.8.8', 53))
+time.sleep(2)
+"#;
+    // The address is the last record's data, once the reply is known to
+    // be an answer whose last record is an A record: an empty or failed
+    // reply ends in the question's type and class, which read as an
+    // address too and would prove nothing.
+    const READ: &str = r#"
+dns.settimeout(10)
+answer, _ = dns.recvfrom(512)
+rcode, count = answer[3] & 0xF, struct.unpack('>H', answer[6:8])[0]
+rtype, rdlen = struct.unpack('>H', answer[-14:-12])[0], struct.unpack('>H', answer[-6:-4])[0]
+assert rcode == 0 and count >= 1 and rtype == 1 and rdlen == 4, (rcode, count, rtype, rdlen)
+print(socket.inet_ntoa(answer[-4:]))
+"#;
+    let filter = std::sync::Arc::new(OneNameOnePort {
+        name: "example.com",
+        port: 80,
+        on: true.into(),
+    });
+    let policy = || NetworkPolicy::Filter(Filter::from_arc(filter.clone()));
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(policy())
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    sandbox.run(ASK).await.unwrap();
+    sandbox.set_network_policy(policy()).unwrap();
+    sandbox.run(READ).await.unwrap();
+    let told = sandbox.drain_output().trim().to_string();
+    assert!(told.parse::<std::net::Ipv4Addr>().is_ok(), "{told:?}");
+    assert_eq!(probe(&mut sandbox, &told, 80).await, "refused");
+    assert_eq!(probe(&mut sandbox, "example.com", 80).await, "passed");
+}
+
 /// A sandbox booted without a network gets none from a policy.
 #[tokio::test]
 async fn net_policy_cannot_be_set_without_a_network() {

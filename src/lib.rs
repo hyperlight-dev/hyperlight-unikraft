@@ -3838,8 +3838,12 @@ impl AppSandbox {
     /// send and DNS question, on sockets old and new.  A TCP connection
     /// already made is not checked again; a restore ends every one the
     /// guest held, so a policy set between a restore and the next run
-    /// governs all of that run's traffic.  A check still waiting on a
-    /// block-list lookup refuses.
+    /// governs all of that run's traffic.  A DNS answer to a question that
+    /// went out before teaches the new policy nothing, and a check still
+    /// waiting on a block-list lookup refuses.  Questions are tracked per
+    /// socket: an answer that arrives late on a new socket the host gave the
+    /// same port can still teach, though only for a name the new policy
+    /// allows, from a resolver it trusts.
     ///
     /// Fails with [`Error::NetworkDisabled`] if the sandbox was booted
     /// without a network ([`SandboxBuilder::network`] or

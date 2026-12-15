@@ -32,7 +32,7 @@
 //! Errno values are Linux errnos (see [`crate::errno`]) — the guest is a
 //! Linux-ABI unikernel whatever the host OS is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,6 +295,104 @@ fn dns_message(data: &[u8], udp: bool) -> &[u8] {
     }
 }
 
+/// The ID of a DNS message sent or read as one datagram.
+fn dns_id(data: &[u8]) -> Option<u16> {
+    data.first_chunk().map(|id| u16::from_be_bytes(*id))
+}
+
+/// Unanswered DNS questions remembered per socket.  musl and glibc ask a
+/// few per lookup, on a socket of its own; c-ares and the like send every
+/// lookup in flight over one socket, A and AAAA for each name.  An entry
+/// is two bytes, so room for a burst costs little.
+const MAX_QUESTIONS: usize = 256;
+
+/// A set of DNS IDs: one bit each, allocated on first insert.
+#[derive(Default)]
+struct IdSet(Option<Box<[u64; 1024]>>);
+
+impl IdSet {
+    fn insert(&mut self, id: u16) {
+        let bits = self.0.get_or_insert_with(|| Box::new([0; 1024]));
+        bits[usize::from(id / 64)] |= 1 << (id % 64);
+    }
+
+    fn contains(&self, id: u16) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|bits| bits[usize::from(id / 64)] & (1 << (id % 64)) != 0)
+    }
+
+    fn absorb(&mut self, other: IdSet) {
+        let Some(other) = other.0 else { return };
+        match &mut self.0 {
+            Some(bits) => bits.iter_mut().zip(other.iter()).for_each(|(a, b)| *a |= b),
+            None => self.0 = Some(other),
+        }
+    }
+}
+
+/// The DNS questions a socket sent, so that an answer teaches only the
+/// policy its question went out under, and only while it is in force: an
+/// answer to a question asked before the policy was replaced must not
+/// bring back an address the new one excludes.
+///
+/// An answer carries its question's ID and nothing else that ties the two,
+/// and it may sit unread long after its question was answered, dropped or
+/// forgotten.  So every ID asked under a replaced policy is tainted for the
+/// socket's life: any answer with it may be a stale one.  The guest's
+/// resolver picks a fresh ID when it asks again.
+#[derive(Default)]
+struct Questions {
+    /// The policy the questions in `asked` and `waiting` went out under.
+    under: Option<Arc<NetworkPolicy>>,
+    /// Every ID asked under `under`, answered or not.
+    asked: IdSet,
+    /// The IDs asked under `under` and not yet answered, oldest first;
+    /// past [`MAX_QUESTIONS`] the oldest is dropped and its answer lost.
+    waiting: VecDeque<u16>,
+    /// Every ID asked under an earlier policy.
+    tainted: IdSet,
+}
+
+impl Questions {
+    /// Starts over if the policy was replaced, tainting what was asked
+    /// under the old one.
+    fn roll_over(&mut self, current: &Arc<NetworkPolicy>) {
+        if self
+            .under
+            .as_ref()
+            .is_some_and(|u| !Arc::ptr_eq(u, current))
+        {
+            self.tainted.absorb(std::mem::take(&mut self.asked));
+            self.waiting.clear();
+            self.under = None;
+        }
+    }
+
+    /// A question that went out under `policy`.
+    fn ask(&mut self, id: u16, policy: Arc<NetworkPolicy>) {
+        self.roll_over(&policy);
+        self.under.get_or_insert(policy);
+        self.asked.insert(id);
+        if self.waiting.len() >= MAX_QUESTIONS {
+            self.waiting.pop_front();
+        }
+        self.waiting.push_back(id);
+    }
+
+    /// An answer read while `current` is in force: the policy it may
+    /// teach, if any.  It uses up the oldest question with its ID.
+    fn answer(&mut self, id: u16, current: &Arc<NetworkPolicy>) -> Option<Arc<NetworkPolicy>> {
+        self.roll_over(current);
+        let i = self.waiting.iter().position(|q| *q == id)?;
+        self.waiting.remove(i);
+        if self.tainted.contains(id) {
+            return None;
+        }
+        self.under.clone()
+    }
+}
+
 /// Never let a dead peer raise SIGPIPE in the host process.
 fn send_flags() -> SendFlags {
     #[cfg(target_os = "linux")]
@@ -371,6 +469,9 @@ struct Socket {
     /// not watched, or unread data on it would make every wait return at
     /// once and spin the step loop.
     interests: PollFlags,
+    /// The DNS questions sent on it (UDP), for deciding which policy, if
+    /// any, an answer read from it may teach.
+    questions: Questions,
 }
 
 impl Socket {
@@ -453,6 +554,7 @@ impl SocketTable {
                 },
                 registration: None,
                 interests: PollFlags::empty(),
+                questions: Questions::default(),
             },
         );
         Ok(fd)
@@ -1248,14 +1350,26 @@ impl Net {
         self.send_allowed(fd, data, meta)
     }
 
-    fn send_allowed(&self, fd: i32, data: &[u8], meta: SockMeta) -> Res<usize> {
-        if meta.peer.is_some_and(|p| p.port() == 53)
-            && !self
-                .policy()
-                .is_some_and(|p| p.allows_query(dns_message(data, meta.udp)))
-        {
-            return Err(errno::EACCES);
+    /// For a datagram bound for port 53, the policy that lets its DNS
+    /// question out, or `EACCES`; `None` for anything else.
+    fn question_policy(
+        &self,
+        to_dns: bool,
+        data: &[u8],
+        udp: bool,
+    ) -> Res<Option<Arc<NetworkPolicy>>> {
+        if !to_dns {
+            return Ok(None);
         }
+        match self.policy() {
+            Some(p) if p.allows_query(dns_message(data, udp)) => Ok(Some(p)),
+            _ => Err(errno::EACCES),
+        }
+    }
+
+    fn send_allowed(&self, fd: i32, data: &[u8], meta: SockMeta) -> Res<usize> {
+        let asked =
+            self.question_policy(meta.peer.is_some_and(|p| p.port() == 53), data, meta.udp)?;
         let mut tbl = self.table();
         // Checked for the peer it had then; one connected since is not.
         if tbl.meta(fd)?.peer != meta.peer {
@@ -1270,6 +1384,14 @@ impl Net {
             net::send(tbl.get(fd)?, data, send_flags()).map_err(from_rustix)
         });
         tbl.note_send(fd, &r)?;
+        // Only a question that went out: one that failed to send has no
+        // answer coming.
+        if let (Some(policy), Ok(_)) = (asked, &r)
+            && meta.udp
+            && let Some(id) = dns_id(data)
+        {
+            tbl.entry_mut(fd)?.questions.ask(id, policy);
+        }
         drop(tbl);
         self.waiter.wake();
         r
@@ -1292,13 +1414,7 @@ impl Net {
     fn sendto_allowed(&self, fd: i32, data: &[u8], addr: SocketAddr) -> Res<usize> {
         let udp = self.table().meta(fd)?.udp;
         // A DNS question sent unconnected: the same name check as `send`.
-        if addr.port() == 53
-            && !self
-                .policy()
-                .is_some_and(|p| p.allows_query(dns_message(data, udp)))
-        {
-            return Err(errno::EACCES);
-        }
+        let asked = self.question_policy(addr.port() == 53, data, udp)?;
         // macOS refuses sendto() on a connected socket (EISCONN) even to its
         // own peer, which Linux accepts.
         #[cfg(target_vendor = "apple")]
@@ -1321,6 +1437,12 @@ impl Net {
             net::sendto(tbl.get(fd)?, data, send_flags(), &addr).map_err(from_rustix)
         });
         tbl.note_send(fd, &r)?;
+        if let (Some(policy), Ok(_)) = (asked, &r)
+            && udp
+            && let Some(id) = dns_id(data)
+        {
+            tbl.entry_mut(fd)?.questions.ask(id, policy);
+        }
         drop(tbl);
         self.waiter.wake();
         r
@@ -1340,9 +1462,9 @@ impl Net {
             }
             _ => None,
         };
-        let fd = tbl.get(fd)?;
+        let handle = tbl.get(fd)?;
         let result = immediate_io(result, || {
-            net::recvfrom(fd, &mut buf[..], RecvFlags::empty())
+            net::recvfrom(handle, &mut buf[..], RecvFlags::empty())
                 .map(|(n, _, from)| (n, from.and_then(|a| SocketAddr::try_from(a).ok())))
                 .map_err(from_rustix)
         });
@@ -1353,9 +1475,9 @@ impl Net {
             // connected socket and not at all on an unconnected one.
             #[cfg(windows)]
             Err(errno::ECONNRESET)
-                if sockopt::socket_type(fd).is_ok_and(|t| t == SocketType::DGRAM) =>
+                if sockopt::socket_type(handle).is_ok_and(|t| t == SocketType::DGRAM) =>
             {
-                return Err(match net::getpeername(fd) {
+                return Err(match net::getpeername(handle) {
                     Ok(Some(_)) => errno::ECONNREFUSED,
                     _ => errno::EAGAIN,
                 });
@@ -1364,12 +1486,38 @@ impl Net {
         };
         drop(tbl);
         buf.truncate(n);
-        // A DNS answer: under an allow list, the addresses it gives for a
-        // listed name are recorded, so the connect that follows is known.
-        if let (Some(src), Some(policy)) = (from, self.policy()) {
-            policy.learn_from_dns_answer(src, &buf);
+        // Only questions to port 53 are recorded, so only a datagram from
+        // there may use one up.
+        if let Some(src) = from
+            && src.port() == 53
+            && let Some(id) = dns_id(&buf)
+        {
+            let asked = self.answered(fd, id);
+            self.learn_answer(asked, src, &buf);
         }
         Ok((buf, from))
+    }
+
+    /// The policy an answer with this ID, read from `fd`, may teach: the
+    /// current one, if a question with that ID went out under it and under
+    /// no other.
+    fn answered(&self, fd: i32, id: u16) -> Option<Arc<NetworkPolicy>> {
+        // The policy first: the table is never locked while waiting on it.
+        let current = self.policy()?;
+        let mut tbl = self.table();
+        tbl.entry_mut(fd).ok()?.questions.answer(id, &current)
+    }
+
+    /// A DNS answer: under an allow list, the addresses it gives for a
+    /// listed name are recorded, so the connect that follows is known; only
+    /// by `asked`, the policy its question went out under, if still in
+    /// force.
+    fn learn_answer(&self, asked: Option<Arc<NetworkPolicy>>, from: SocketAddr, data: &[u8]) {
+        if let (Some(asked), Some(policy)) = (asked, self.policy())
+            && Arc::ptr_eq(&asked, &policy)
+        {
+            policy.learn_from_dns_answer(from, data);
+        }
     }
 
     fn shutdown(&self, fd: i32, how: i32) -> Res<()> {
@@ -3209,6 +3357,195 @@ mod tests {
                 .unwrap()
                 .allows_query(&dns_query(&["localhost"]))
         );
+    }
+
+    /// A policy that learns `localhost` from one resolver, and helpers to
+    /// ask and answer on a UDP socket with a chosen ID.
+    struct DnsRig {
+        net: Net,
+        resolver: SocketAddr,
+    }
+
+    impl DnsRig {
+        const OLD: &str = "203.0.113.9";
+
+        fn new() -> Self {
+            let resolver: SocketAddr = "192.0.2.53:53".parse().unwrap();
+            let rig = DnsRig {
+                net: Net::new(NetworkPolicy::AllowAll, None),
+                resolver,
+            };
+            assert!(rig.net.set_policy(rig.listed()));
+            rig
+        }
+
+        fn listed(&self) -> NetworkPolicy {
+            let list = AllowList::from_hosts(&["localhost"]).unwrap();
+            list.exempt_resolvers([self.resolver.ip()]);
+            NetworkPolicy::AllowList(list)
+        }
+
+        fn swap(&self) {
+            assert!(self.net.set_policy(self.listed()));
+        }
+
+        fn ask(&self, s: i32, id: u16) {
+            let mut q = crate::net_policy::tests::dns_query(&["localhost"]);
+            q[..2].copy_from_slice(&id.to_be_bytes());
+            self.net.sendto(s, &q, self.resolver).unwrap();
+        }
+
+        /// Reads an answer for `localhost` at `ip`; true if it taught.
+        fn answer(&self, s: i32, id: u16, ip: &str) -> bool {
+            let mut a = crate::net_policy::tests::dns_answer("localhost", ip.parse().unwrap());
+            a[..2].copy_from_slice(&id.to_be_bytes());
+            let asked = self.net.answered(s, id);
+            self.net.learn_answer(asked, self.resolver, &a);
+            self.reaches(ip)
+        }
+
+        fn reaches(&self, ip: &str) -> bool {
+            let to = SocketAddr::new(ip.parse().unwrap(), 443);
+            self.net.allow_outbound(&to, false) == Ok(())
+        }
+    }
+
+    /// An answer read after the policy was replaced teaches nothing if its
+    /// question went out under the old one: it must not bring back an
+    /// address the new policy excludes.  A question asked under the current
+    /// policy does teach, and an answer nobody asked for does not.
+    #[test]
+    fn an_answer_to_a_question_asked_under_a_replaced_policy_teaches_nothing() {
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 1);
+        rig.swap();
+        assert!(!rig.answer(s, 1, DnsRig::OLD));
+
+        rig.ask(s, 2);
+        assert!(rig.answer(s, 2, DnsRig::OLD));
+        assert!(!rig.answer(s, 3, "203.0.113.10"));
+    }
+
+    /// A question asked after a swap does not vouch for the answer to one
+    /// asked before it, with another ID or with the same one, in either
+    /// order of arrival.
+    #[test]
+    fn a_later_question_does_not_vouch_for_an_earlier_answer() {
+        // Q1 before the swap, Q2 after: Q1's answer teaches nothing.
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 1);
+        rig.swap();
+        rig.ask(s, 2);
+        assert!(!rig.answer(s, 1, DnsRig::OLD));
+
+        // One ID asked before and after: the answers cannot be told
+        // apart, so neither teaches, whichever is read first.
+        for stale_last in [true, false] {
+            let rig = DnsRig::new();
+            let s = udp(&rig.net);
+            rig.ask(s, 7);
+            rig.swap();
+            rig.ask(s, 7);
+            let (first, second) = if stale_last {
+                ("203.0.113.20", DnsRig::OLD)
+            } else {
+                (DnsRig::OLD, "203.0.113.20")
+            };
+            assert!(!rig.answer(s, 7, first));
+            assert!(!rig.answer(s, 7, second));
+            // A fresh ID still teaches.
+            rig.ask(s, 8);
+            assert!(rig.answer(s, 8, "203.0.113.30"));
+        }
+    }
+
+    /// Pushing a stale question out of the waiting list with a flood of
+    /// new ones does not let a later question reuse its ID: the ID stays
+    /// tainted.  A flood under one policy loses only the oldest answers.
+    #[test]
+    fn a_flood_neither_frees_a_stale_id_nor_stops_learning() {
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 0xbeef);
+        rig.swap();
+        for id in 0..=MAX_QUESTIONS as u16 {
+            rig.ask(s, id);
+        }
+        rig.ask(s, 0xbeef);
+        assert!(!rig.answer(s, 0xbeef, DnsRig::OLD));
+
+        // The oldest of the flood was dropped; the newest still teach.
+        assert!(!rig.answer(s, 0, "203.0.113.40"));
+        assert!(rig.answer(s, MAX_QUESTIONS as u16, "203.0.113.41"));
+    }
+
+    /// An ID whose question left the waiting list before the swap, pushed
+    /// out by newer ones or used up by another datagram with its ID, is
+    /// tainted all the same: its real answer may still be unread.
+    #[test]
+    fn an_id_asked_before_a_swap_stays_tainted_once_it_stops_waiting() {
+        // Pushed out under the old policy.
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 0xbeef);
+        for id in 0..MAX_QUESTIONS as u16 {
+            rig.ask(s, id);
+        }
+        rig.swap();
+        rig.ask(s, 0xbeef);
+        assert!(!rig.answer(s, 0xbeef, DnsRig::OLD));
+
+        // Used up by an earlier datagram with its ID.
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 0xbeef);
+        assert!(rig.answer(s, 0xbeef, "203.0.113.60"));
+        rig.swap();
+        rig.ask(s, 0xbeef);
+        assert!(!rig.answer(s, 0xbeef, DnsRig::OLD));
+    }
+
+    /// A resolver that keeps one socket for every lookup in flight (c-ares)
+    /// sends A and AAAA for many names before any answer: each answer
+    /// still teaches.
+    #[test]
+    fn a_burst_on_one_socket_learns_every_answer() {
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        for id in 0..64 {
+            rig.ask(s, id);
+        }
+        for id in 0..64u16 {
+            assert!(rig.answer(s, id, &format!("203.0.113.{}", 100 + id)));
+        }
+    }
+
+    /// Two questions sharing an ID under one policy (A and AAAA, say) get
+    /// two answers, and each teaches.
+    #[test]
+    fn two_answers_to_one_id_both_teach() {
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        rig.ask(s, 5);
+        rig.ask(s, 5);
+        assert!(rig.answer(s, 5, "203.0.113.50"));
+        assert!(rig.answer(s, 5, "203.0.113.51"));
+    }
+
+    /// A question that failed to send is not recorded: no answer to it is
+    /// coming, so none may be taken for one.
+    #[test]
+    fn a_question_that_fails_to_send_is_not_recorded() {
+        let rig = DnsRig::new();
+        let s = udp(&rig.net);
+        // Too big for one datagram: the send fails after the name check.
+        let mut big = crate::net_policy::tests::dns_query(&["localhost"]);
+        big[..2].copy_from_slice(&9u16.to_be_bytes());
+        big.resize(70_000, 0);
+        assert!(rig.net.sendto(s, &big, rig.resolver).is_err());
+        assert!(!rig.answer(s, 9, DnsRig::OLD));
     }
 
     /// The boot policy a restore puts back is the one the sandbox was
