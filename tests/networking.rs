@@ -775,6 +775,48 @@ def ask(name, server):
     assert_eq!(sandbox.drain_output().trim(), "sent refused");
 }
 
+/// A sandbox booted with listen ports and no policy (so an allow list of
+/// nothing) can be given an outbound policy for a run; the restore that
+/// ends the run binds the guest's listener again and takes the outbound
+/// policy back to nothing.
+#[tokio::test]
+async fn net_policy_set_for_a_run_on_a_listen_ports_sandbox() {
+    let ip = host_ip();
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .listen_ports(ListenPorts::all())
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    // A port of the guest's choosing: one bound to port 0 is given another
+    // on restore.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    sandbox
+        .run(format!(
+            "import socket\nsrv = socket.socket()\nsrv.bind(('127.0.0.1', {port}))\nsrv.listen(4)"
+        ))
+        .await
+        .unwrap();
+    let base = sandbox.snapshot().unwrap();
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "refused");
+
+    let run = AllowList::from_hosts(&[ip.as_str()]).unwrap();
+    sandbox
+        .set_network_policy(NetworkPolicy::AllowList(run))
+        .unwrap();
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "passed");
+
+    sandbox.restore(base).unwrap();
+    let listener = sandbox.listen_addr(port).expect("listener bound again");
+    std::net::TcpStream::connect_timeout(&listener, std::time::Duration::from_secs(5))
+        .expect("the restored listener takes connections");
+    assert_eq!(probe(&mut sandbox, &ip, UNUSED_PORT).await, "refused");
+}
+
 /// Without a restore between, a DNS answer the guest reads after its
 /// policy was replaced, to a question asked before, teaches the new policy
 /// nothing: under a filter, the address it gives stays unreachable until
