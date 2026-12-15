@@ -828,10 +828,13 @@ impl Net {
         }
         let net = self.clone();
         let reply = async move {
-            // A policy replaced while the lookup ran is not the one to
-            // obey: refuse, and let the guest try again under the new one.
+            // A policy replaced before the lookup starts or while it runs
+            // is not the one to obey: refuse, and let the guest try again
+            // under the new one.  Checking first spares a resolver slot
+            // (of the process-wide few) for a lookup bound to be refused.
             let current = |net: &Self| net.policy().is_some_and(|p| Arc::ptr_eq(&p, &policy));
-            int_reply(if policy.allows_async(&addr, udp).await && current(&net) {
+            let allowed = current(&net) && policy.allows_async(&addr, udp).await && current(&net);
+            int_reply(if allowed {
                 operation(&net)
             } else {
                 -errno::EACCES
@@ -3216,36 +3219,68 @@ mod tests {
     }
 
     /// A check deferred for a block-list lookup refuses if the policy was
-    /// replaced while it waited, even when the old policy would allow it.
+    /// replaced, even when the old policy would allow it: replaced before
+    /// the check is first polled, it answers at once, starting no lookup;
+    /// replaced while the lookup runs, it refuses when the lookup ends.
     #[tokio::test]
     async fn a_deferred_check_refuses_once_its_policy_is_replaced() {
         use crate::net_policy::BlockList;
-        let net = Arc::new(Net::new(
-            NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
-            None,
-        ));
-        let addr = "192.0.2.1:9".parse().unwrap();
-        let mut engine = PendingCalls::default();
-        engine.inbox.lock().unwrap().negotiated = true;
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let called = calls.clone();
-        let reply = net.authorized_reply(addr, true, &engine.inbox, move |_| {
-            called.fetch_add(1, Ordering::Relaxed);
-            42
-        });
-        assert_eq!(reply[0], 2);
-        assert!(net.set_policy(NetworkPolicy::AllowAll));
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| engine.poll_batch(cx)))
-                .await
-                .unwrap()
-                .unwrap(),
-            Wake::Calls
-        );
-        let batch = engine.take_batch();
-        assert_eq!(&batch[20..], int_reply(-errno::EACCES));
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        engine.delivered();
+        for while_looking_up in [false, true] {
+            // The lookup (of `localhost`, from the hosts file) runs on a
+            // thread of its own and may win the race with the first poll;
+            // an attempt it wins was decided under the old policy, as it
+            // should be, and proves nothing here, so it is tried again.
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                assert!(
+                    attempts <= 50,
+                    "the lookup always ended before the first poll"
+                );
+                let net = Arc::new(Net::new(
+                    NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
+                    None,
+                ));
+                let addr = "192.0.2.1:9".parse().unwrap();
+                let mut engine = PendingCalls::default();
+                engine.inbox.lock().unwrap().negotiated = true;
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let called = calls.clone();
+                let reply = net.authorized_reply(addr, true, &engine.inbox, move |_| {
+                    called.fetch_add(1, Ordering::Relaxed);
+                    42
+                });
+                assert_eq!(reply[0], 2);
+                let woke = if while_looking_up {
+                    // The first poll starts the lookup.
+                    if poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_some() {
+                        continue;
+                    }
+                    assert!(net.set_policy(NetworkPolicy::AllowAll));
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        poll_fn(|cx| engine.poll_batch(cx)),
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    assert!(net.set_policy(NetworkPolicy::AllowAll));
+                    poll_fn(|cx| engine.poll_batch(cx))
+                        .now_or_never()
+                        .expect("answered without a lookup")
+                };
+                assert_eq!(woke.unwrap(), Wake::Calls, "{while_looking_up}");
+                let batch = engine.take_batch();
+                assert_eq!(
+                    &batch[20..],
+                    int_reply(-errno::EACCES),
+                    "{while_looking_up}"
+                );
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                engine.delivered();
+                break;
+            }
+        }
     }
 
     #[tokio::test]
