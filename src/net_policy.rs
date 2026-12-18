@@ -1302,6 +1302,33 @@ pub(crate) mod tests {
         assert!(dns_question_names(&truncated).is_none());
     }
 
+    /// A forwarder may write every name in full, where a resolver points
+    /// back at the question's, and append an OPT record the question did
+    /// not ask for (a reply seen on a network that answers port 53
+    /// itself): the answer section's addresses are read all the same.
+    #[test]
+    fn dns_answer_ips_reads_names_written_in_full() {
+        let name = b"\x07example\x03com\x00";
+        let mut m = vec![0x36, 0x38, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 1];
+        m.extend_from_slice(name);
+        m.extend_from_slice(&[0, 1, 0, 1]);
+        for ip in [[172, 66, 147, 243], [104, 20, 23, 154]] {
+            m.extend_from_slice(name);
+            m.extend_from_slice(&[0, 1, 0, 1, 0, 0, 1, 0x26, 0, 4]);
+            m.extend_from_slice(&ip);
+        }
+        m.extend_from_slice(&[0, 0, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        let (asked, ips) = dns_answer_ips(&m).unwrap();
+        assert_eq!(asked, "example.com");
+        assert_eq!(
+            ips,
+            vec![
+                "172.66.147.243".parse::<IpAddr>().unwrap(),
+                "104.20.23.154".parse::<IpAddr>().unwrap()
+            ]
+        );
+    }
+
     /// `::ffff:a.b.c.d` on a dual-stack socket reaches a.b.c.d, so every
     /// rule must see through it.
     #[tokio::test]
