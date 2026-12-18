@@ -832,17 +832,34 @@ dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 dns.sendto(q, ('8.8.8.8', 53))
 time.sleep(2)
 "#;
-    // The address is the last record's data, once the reply is known to
-    // be an answer whose last record is an A record: an empty or failed
-    // reply ends in the question's type and class, which read as an
-    // address too and would prove nothing.
+    // The address is read out of the answer section, record by record,
+    // not off the end of the reply: a forwarder between the guest and
+    // 8.8.8.8 may write names in full and append an OPT record, and an
+    // empty or failed reply ends in the question's type and class, which
+    // read as an address too and would prove nothing.
     const READ: &str = r#"
+def skip_name(m, i):
+    while m[i]:
+        if m[i] & 0xC0:
+            return i + 2
+        i += m[i] + 1
+    return i + 1
 dns.settimeout(10)
 answer, _ = dns.recvfrom(512)
-rcode, count = answer[3] & 0xF, struct.unpack('>H', answer[6:8])[0]
-rtype, rdlen = struct.unpack('>H', answer[-14:-12])[0], struct.unpack('>H', answer[-6:-4])[0]
-assert rcode == 0 and count >= 1 and rtype == 1 and rdlen == 4, (rcode, count, rtype, rdlen)
-print(socket.inet_ntoa(answer[-4:]))
+rcode = answer[3] & 0xF
+asked, count = struct.unpack('>HH', answer[4:8])
+i, told = 12, None
+for _ in range(asked):
+    i = skip_name(answer, i) + 4
+for _ in range(count):
+    i = skip_name(answer, i)
+    rtype, rdlen = struct.unpack('>H', answer[i:i + 2])[0], struct.unpack('>H', answer[i + 8:i + 10])[0]
+    i += 10
+    if rtype == 1 and rdlen == 4:
+        told = socket.inet_ntoa(answer[i:i + 4])
+    i += rdlen
+assert rcode == 0 and told, (rcode, count, answer.hex())
+print(told)
 "#;
     let filter = std::sync::Arc::new(OneNameOnePort {
         name: "example.com",
