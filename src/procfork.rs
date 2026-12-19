@@ -314,7 +314,15 @@ pub(crate) fn register(
     target.register_host_function(
         "proc_wait",
         move |pid: i32, options: i32| -> hyperlight_host::Result<Vec<u8>> {
-            Ok(park(&pending, h.wait(pid, options)))
+            // A wait that is not to block is answered in the same exit.
+            use futures::FutureExt;
+            let mut wait = h.wait(pid, options);
+            if options & 1 != 0 {
+                if let Some(now) = (&mut wait).now_or_never() {
+                    return Ok(done(now));
+                }
+            }
+            Ok(park(&pending, wait))
         },
     )?;
     let (h, pending) = (host.clone(), inbox.clone());
