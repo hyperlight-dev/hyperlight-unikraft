@@ -106,6 +106,10 @@ struct Node {
     events_pending: AtomicUsize,
     /// The sandbox is over.
     gone: AtomicBool,
+    /// A thread is at ending it with SIGKILL.
+    killing: AtomicBool,
+    /// Its children that ended and that it may still wait for.
+    zombie_ids: Mutex<Vec<i32>>,
 }
 
 impl Node {
@@ -131,6 +135,8 @@ impl Node {
             running: AtomicUsize::new(0),
             events_pending: AtomicUsize::new(0),
             gone: AtomicBool::new(false),
+            killing: AtomicBool::new(false),
+            zombie_ids: Mutex::default(),
         })
     }
 
@@ -257,6 +263,11 @@ impl ForkHost for Handle {
                 // never between two runs for this side to see. So keep at
                 // it until one lands or the sandbox is over.
                 let victim = target.clone();
+                // One such thread per sandbox, however often it is killed.
+                if victim.killing.swap(true, Ordering::SeqCst) {
+                    self.0.pipes.note_activity();
+                    return 0;
+                }
                 std::thread::spawn(move || {
                     while !victim.gone.load(Ordering::SeqCst) {
                         let handle = victim.interrupt.lock().unwrap().clone();
@@ -390,17 +401,31 @@ fn run_sandbox(
                     break 'fork;
                 };
                 const EAGAIN: i32 = 11;
-                if run.live.lock().unwrap().len() >= MAX_LIVE {
-                    let _ = done.send(-EAGAIN);
+                // The guest gave the call up (a signal ended the thread
+                // that made it): there is nobody to be the child.
+                if done.is_canceled() {
                     break 'fork;
                 }
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
+                let child_node = Node::new(&run, id, Some(&node));
+                // Counted from here, so sandboxes that fork at the same
+                // time cannot pass the limit together; and the deadlock
+                // check must not find the tree without it while it starts.
+                {
+                    let mut live = run.live.lock().unwrap();
+                    if live.len() >= MAX_LIVE {
+                        let _ = done.send(-EAGAIN);
+                        break 'fork;
+                    }
+                    live.insert(child_node.member, child_node.clone());
+                }
                 let started = Instant::now();
                 // fork() fails; the process that asked goes on.
                 let snapshot = match sandbox.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(e) => {
                         eprintln!("fork_run: fork: snapshot: {e}");
+                        run.live.lock().unwrap().remove(&child_node.member);
                         let _ = done.send(-EAGAIN);
                         break 'fork;
                     }
@@ -411,18 +436,13 @@ fn run_sandbox(
                 let started = Instant::now();
                 let (booted, child_booted) = std::sync::mpsc::channel();
                 let (child_run, parent) = (run.clone(), node.clone());
-                let child_node = Node::new(&run, id, Some(&node));
                 // Nothing of the guest ran since the snapshot, so these are
                 // the ends the child's memory says it holds.
                 run.pipes.fork(node.member, child_node.member);
                 node.running.fetch_add(1, Ordering::SeqCst);
-                // Known from now on: to kill(), and to the deadlock check,
-                // which must not find the tree without it while it starts.
+                // Known to kill() from now on.
                 run.nodes.lock().unwrap().insert(id, child_node.clone());
-                run.live
-                    .lock()
-                    .unwrap()
-                    .insert(child_node.member, child_node.clone());
+                let started_child = child_node.clone();
                 std::thread::spawn(move || {
                     let builder = child_run
                         .config
@@ -440,6 +460,9 @@ fn run_sandbox(
                         255
                     });
                     child_node.gone.store(true, Ordering::SeqCst);
+                    if std::env::var_os("FORK_RUN_TRACE").is_some() {
+                        eprintln!("fork_run: child {id} ended, status {status}");
+                    }
                     child_run.pipes.leave(member);
                     if child_node.interrupt.lock().unwrap().is_none() {
                         // It never started: fork() failed in the parent,
@@ -449,7 +472,18 @@ fn run_sandbox(
                         child_run.pipes.note_activity();
                         return;
                     }
-                    child_run.zombies.lock().unwrap().insert(id);
+                    // What it left unwaited goes with it; and it is itself
+                    // there to be waited for only while its parent is.
+                    {
+                        let mut zombies = child_run.zombies.lock().unwrap();
+                        for gone in child_node.zombie_ids.lock().unwrap().drain(..) {
+                            zombies.remove(&gone);
+                        }
+                        if !parent.gone.load(Ordering::SeqCst) {
+                            zombies.insert(id);
+                            parent.zombie_ids.lock().unwrap().push(id);
+                        }
+                    }
                     child_run.nodes.lock().unwrap().remove(&id);
                     // What the guest said of its end; without that (the
                     // sandbox failed), its exit code.
@@ -490,7 +524,18 @@ fn run_sandbox(
                         started.elapsed().as_secs_f64() * 1e3
                     );
                 }
-                let _ = done.send(answer);
+                // Given up meanwhile: the copy holds no thread that asked,
+                // so it would run the parent's program a second time.
+                if done.send(answer).is_err() && answer > 0 {
+                    started_child.killed.store(true, Ordering::SeqCst);
+                    while !started_child.gone.load(Ordering::SeqCst) {
+                        let handle = started_child.interrupt.lock().unwrap().clone();
+                        if handle.is_some_and(|h| h.kill()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
             }
             match yielded {
                 Yield::Blocked { .. } => {}

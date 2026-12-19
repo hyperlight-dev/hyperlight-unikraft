@@ -82,6 +82,9 @@ struct Member {
     /// Something about one of its pipes changed since it was last told.
     dirty: bool,
     waiting: Option<oneshot::Sender<()>>,
+    /// The last pipe of a reply that had no room for all of them: the next
+    /// reply goes on after it.
+    told_up_to: Option<i32>,
 }
 
 #[derive(Default)]
@@ -276,14 +279,27 @@ impl SharedPipes {
                 let entry = table.members.entry(member).or_default();
                 if entry.dirty {
                     entry.dirty = false;
+                    let after = entry.told_up_to.take();
                     let mut reply = vec![0u8; 5];
                     let mut count = 0i32;
-                    for (id, pipe) in &table.pipes {
-                        if !(pipe.readers.contains(&member) || pipe.writers.contains(&member)) {
-                            continue;
-                        }
-                        // Leave room in the guest's 4 KiB reply buffer.
+                    let mut ids: Vec<i32> = table
+                        .pipes
+                        .iter()
+                        .filter(|(id, pipe)| {
+                            after.is_none_or(|after| **id > after)
+                                && (pipe.readers.contains(&member)
+                                    || pipe.writers.contains(&member))
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    ids.sort_unstable();
+                    let mut more = None;
+                    for id in &ids {
+                        let pipe = &table.pipes[id];
+                        // Leave room in the guest's 4 KiB reply buffer; the
+                        // rest is for the next reply, which is due at once.
                         if count == 800 {
+                            more = Some(ids[799]);
                             break;
                         }
                         let (hup, err) = (pipe.writers.is_empty(), pipe.readers.is_empty());
@@ -296,6 +312,11 @@ impl SharedPipes {
                         count += 1;
                     }
                     reply[1..5].copy_from_slice(&count.to_le_bytes());
+                    if more.is_some() {
+                        let entry = table.members.entry(member).or_default();
+                        entry.told_up_to = more;
+                        entry.dirty = true;
+                    }
                     return reply;
                 }
                 let (tx, rx) = oneshot::channel();
