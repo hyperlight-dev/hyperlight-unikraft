@@ -106,6 +106,9 @@ struct Node {
     events_pending: AtomicUsize,
     /// The sandbox is over.
     gone: AtomicBool,
+    /// Started for a fork() nobody was making any more: a copy of its
+    /// parent with no thread that asked, which must not run on.
+    stray: AtomicBool,
     /// A thread is at ending it with SIGKILL.
     killing: AtomicBool,
     /// Its children that ended and that it may still wait for.
@@ -135,6 +138,7 @@ impl Node {
             running: AtomicUsize::new(0),
             events_pending: AtomicUsize::new(0),
             gone: AtomicBool::new(false),
+            stray: AtomicBool::new(false),
             killing: AtomicBool::new(false),
             zombie_ids: Mutex::default(),
         })
@@ -166,6 +170,7 @@ impl Node {
                     if let Some(run) = self.run.upgrade() {
                         run.zombies.lock().unwrap().remove(&id);
                     }
+                    self.zombie_ids.lock().unwrap().retain(|z| *z != id);
                     return id << 16 | (status & 0xffff);
                 }
             }
@@ -336,6 +341,14 @@ fn run_sandbox(
             Err(e) => return Err(e.to_string()),
         };
         *node.interrupt.lock().unwrap() = Some(sandbox.interrupt_handle());
+        // The thread that forked asks which side it is on as the first thing
+        // the copy does. Nobody asked: the fork() was given up between the
+        // request and the snapshot (a cancelled call is only seen dropped at
+        // the next poll), and this is a second copy of the parent.
+        if node.child_id.load(Ordering::SeqCst) != 0 && workload.is_none() {
+            node.stray.store(true, Ordering::SeqCst);
+            return Ok(0);
+        }
         run.live.lock().unwrap().insert(node.member, node.clone());
         run.pipes.note_activity();
         if workload.is_some() && std::env::var_os("FORK_RUN_BASELINE").is_some() {
@@ -464,6 +477,13 @@ fn run_sandbox(
                         eprintln!("fork_run: child {id} ended, status {status}");
                     }
                     child_run.pipes.leave(member);
+                    if child_node.stray.load(Ordering::SeqCst) {
+                        parent.running.fetch_sub(1, Ordering::SeqCst);
+                        child_run.nodes.lock().unwrap().remove(&id);
+                        child_run.live.lock().unwrap().remove(&member);
+                        child_run.pipes.note_activity();
+                        return;
+                    }
                     if child_node.interrupt.lock().unwrap().is_none() {
                         // It never started: fork() failed in the parent,
                         // which has no such child to hear of.

@@ -85,6 +85,9 @@ struct Member {
     /// The last pipe of a reply that had no room for all of them: the next
     /// reply goes on after it.
     told_up_to: Option<i32>,
+    /// A pipe changed while a reply in several parts was under way: it may
+    /// be one already told, so all are told again.
+    changed_meanwhile: bool,
 }
 
 #[derive(Default)]
@@ -102,6 +105,7 @@ impl PipeTable {
         for member in pipe.readers.iter().chain(&pipe.writers) {
             let member = self.members.entry(*member).or_default();
             member.dirty = true;
+            member.changed_meanwhile |= member.told_up_to.is_some();
             if let Some(waiting) = member.waiting.take() {
                 let _ = waiting.send(());
             }
@@ -312,9 +316,11 @@ impl SharedPipes {
                         count += 1;
                     }
                     reply[1..5].copy_from_slice(&count.to_le_bytes());
+                    let entry = table.members.entry(member).or_default();
                     if more.is_some() {
-                        let entry = table.members.entry(member).or_default();
                         entry.told_up_to = more;
+                        entry.dirty = true;
+                    } else if std::mem::take(&mut entry.changed_meanwhile) {
                         entry.dirty = true;
                     }
                     return reply;
