@@ -14,7 +14,8 @@ use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 use hyperlight_unikraft::{
-    AppSandbox, Exec, ForkHost, Mount, NetworkPolicy, SandboxBuilder, Yield, set_fork_host,
+    AppSandbox, Exec, ForkHost, Mount, NetworkPolicy, SandboxBuilder, SharedPipes, Yield,
+    set_fork_host,
 };
 
 #[derive(Clone, Default)]
@@ -53,13 +54,21 @@ struct Run {
     forks: AtomicUsize,
     snapshot_us: AtomicUsize,
     boot_us: AtomicUsize,
+    pipes: Arc<SharedPipes>,
+    next_member: std::sync::atomic::AtomicU64,
 }
 
 /// One sandbox's side of fork and wait.
 struct Node {
+    pipes: Arc<SharedPipes>,
+    /// This sandbox's id among the holders of the shared pipes.
+    member: u64,
     fork_request: Mutex<Option<oneshot::Sender<i32>>>,
     is_child: AtomicBool,
     ended_tx: mpsc::UnboundedSender<(i32, i32)>,
+    /// Ids of ended children, for SIGCHLD.
+    event_tx: mpsc::UnboundedSender<i32>,
+    event_rx: Arc<futures::lock::Mutex<mpsc::UnboundedReceiver<i32>>>,
     ended_rx: futures::lock::Mutex<mpsc::UnboundedReceiver<(i32, i32)>>,
     /// Children that ended and were not waited for yet: (id, wait status).
     ended: Mutex<Vec<(i32, i32)>>,
@@ -67,12 +76,17 @@ struct Node {
 }
 
 impl Node {
-    fn new(is_child: bool) -> Arc<Self> {
+    fn new(run: &Run, is_child: bool) -> Arc<Self> {
         let (ended_tx, ended_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
         Arc::new(Self {
+            pipes: run.pipes.clone(),
+            member: run.next_member.fetch_add(1, Ordering::SeqCst),
             fork_request: Mutex::default(),
             is_child: AtomicBool::new(is_child),
             ended_tx,
+            event_tx,
+            event_rx: Arc::new(futures::lock::Mutex::new(event_rx)),
             ended_rx: futures::lock::Mutex::new(ended_rx),
             ended: Mutex::default(),
             running: AtomicUsize::new(0),
@@ -123,6 +137,18 @@ impl ForkHost for Handle {
     fn take_is_child(&self) -> bool {
         self.0.is_child.swap(false, Ordering::SeqCst)
     }
+    fn child_event(&self) -> BoxFuture<'static, i32> {
+        let events = self.0.event_rx.clone();
+        Box::pin(async move {
+            match events.lock().await.next().await {
+                Some(id) => id,
+                None => futures::future::pending().await,
+            }
+        })
+    }
+    fn pipes(&self) -> Option<(Arc<SharedPipes>, u64)> {
+        Some((self.0.pipes.clone(), self.0.member))
+    }
 }
 
 /// Boot a sandbox on this thread and run it to its end: its exit status.
@@ -143,6 +169,17 @@ fn run_sandbox(
         if let Some(booted) = booted {
             let _ = booted.send(());
         }
+        if workload.is_some() && std::env::var_os("FORK_RUN_BASELINE").is_some() {
+            // A first snapshot copies every page the guest has touched; later
+            // ones only what changed since. Paying it here keeps it out of
+            // the first fork.
+            let started = Instant::now();
+            drop(sandbox.snapshot().map_err(|e| e.to_string())?);
+            eprintln!(
+                "fork_run: baseline snapshot {:.1} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if let Some(workload) = workload {
             sandbox.submit(workload).map_err(|e| e.to_string())?;
         }
@@ -159,29 +196,44 @@ fn run_sandbox(
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
                 let started = Instant::now();
                 let snapshot = sandbox.snapshot().map_err(|e| e.to_string())?;
+                let snapshot_took = started.elapsed();
                 run.snapshot_us
-                    .fetch_add(started.elapsed().as_micros() as usize, Ordering::SeqCst);
+                    .fetch_add(snapshot_took.as_micros() as usize, Ordering::SeqCst);
                 let started = Instant::now();
                 let (booted, child_booted) = std::sync::mpsc::channel();
                 let (child_run, parent) = (run.clone(), node.clone());
+                let child_node = Node::new(&run, true);
+                // Nothing of the guest ran since the snapshot, so these are
+                // the ends the child's memory says it holds.
+                run.pipes.fork(node.member, child_node.member);
                 node.running.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let builder = child_run
                         .config
                         .apply(SandboxBuilder::from_snapshot(snapshot), false);
+                    let member = child_node.member;
                     let status =
-                        run_sandbox(child_run, Node::new(true), builder, None, Some(booted))
+                        run_sandbox(child_run.clone(), child_node, builder, None, Some(booted))
                             .unwrap_or_else(|e| {
                                 eprintln!("fork_run: child {id}: {e}");
                                 255
                             });
+                    child_run.pipes.leave(member);
                     let _ = parent.ended_tx.unbounded_send((id, (status & 0xff) << 8));
+                    let _ = parent.event_tx.unbounded_send(id);
                 });
                 // As after fork(): the parent goes on once the child exists.
                 let answer = if child_booted.recv().is_ok() { id } else { -11 };
                 run.boot_us
                     .fetch_add(started.elapsed().as_micros() as usize, Ordering::SeqCst);
                 run.forks.fetch_add(1, Ordering::SeqCst);
+                if std::env::var_os("FORK_RUN_TRACE").is_some() {
+                    eprintln!(
+                        "fork_run: fork {id}: snapshot {:.1} ms, child start {:.1} ms",
+                        snapshot_took.as_secs_f64() * 1e3,
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 let _ = done.send(answer);
             }
             match yielded {
@@ -219,7 +271,28 @@ fn main() {
             _ => panic!("{usage}"),
         }
     }
-    let builder = config.apply(SandboxBuilder::from_initrd(&rootfs), true);
+    // FORK_RUN_WARM=DIR: start the first sandbox from a snapshot saved in DIR
+    // (made on the first run), as `hluk run` does from its cache.
+    let builder = match std::env::var_os("FORK_RUN_WARM") {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            if !dir.exists() {
+                let mut sandbox = config
+                    .apply(SandboxBuilder::from_initrd(&rootfs), true)
+                    .boot()
+                    .expect("boot");
+                sandbox.snapshot_to(&dir).expect("save the snapshot");
+            }
+            let started = Instant::now();
+            let snapshot = hyperlight_unikraft::load_snapshot(&dir).expect("load the snapshot");
+            eprintln!(
+                "fork_run: loaded the snapshot in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            config.apply(SandboxBuilder::from_snapshot(snapshot), false)
+        }
+        None => config.apply(SandboxBuilder::from_initrd(&rootfs), true),
+    };
     let run = Arc::new(Run {
         config,
         ..Run::default()
@@ -227,7 +300,7 @@ fn main() {
     let started = Instant::now();
     let status = run_sandbox(
         run.clone(),
-        Node::new(false),
+        Node::new(&run, false),
         builder,
         Some(Exec::Guest(command.join(" "))),
         None,

@@ -56,7 +56,7 @@ pub mod fuzzing;
 mod hostconsole;
 mod hostfs;
 mod procfork;
-pub use procfork::{ForkHost, set_fork_host};
+pub use procfork::{ForkHost, SharedPipes, set_fork_host};
 mod hostnet;
 pub mod net_policy;
 mod profile;

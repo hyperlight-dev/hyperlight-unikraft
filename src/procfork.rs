@@ -12,7 +12,10 @@
 //! [`boot`](crate::SandboxBuilder::boot): a prototype's wiring.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+
+use futures::channel::oneshot;
 
 use futures::future::BoxFuture;
 use hyperlight_host::func::Registerable;
@@ -31,6 +34,230 @@ pub trait ForkHost: Send + Sync + 'static {
     /// Whether this sandbox was just started as the child of a fork. True
     /// once, for the fork that made it.
     fn take_is_child(&self) -> bool;
+    /// Resolves to the id of a child that ended and was not reported here
+    /// yet: what the kernel turns into the parent's `SIGCHLD`. Each child
+    /// once. The default never resolves: no `SIGCHLD`.
+    fn child_event(&self) -> BoxFuture<'static, i32> {
+        Box::pin(futures::future::pending())
+    }
+    /// The pipes this sandbox shares with the others of its fork tree, and
+    /// its member id there. `None`: pipes stay inside each sandbox, and one
+    /// open across a fork becomes two unrelated copies.
+    fn pipes(&self) -> Option<(Arc<SharedPipes>, u64)> {
+        None
+    }
+}
+
+const EAGAIN: i32 = 11;
+const EBADF: i32 = 9;
+const EPIPE: i32 = 32;
+/// As a Linux pipe's default buffer.
+const PIPE_CAPACITY: usize = 65536;
+
+#[derive(Default)]
+struct Pipe {
+    data: VecDeque<u8>,
+    readers: HashSet<u64>,
+    writers: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct Member {
+    /// Something about one of its pipes changed since it was last told.
+    dirty: bool,
+    waiting: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct PipeTable {
+    pipes: HashMap<i32, Pipe>,
+    members: HashMap<u64, Member>,
+    next_pipe: i32,
+}
+
+impl PipeTable {
+    fn touch(&mut self, id: i32) {
+        let Some(pipe) = self.pipes.get(&id) else {
+            return;
+        };
+        for member in pipe.readers.iter().chain(&pipe.writers) {
+            let member = self.members.entry(*member).or_default();
+            member.dirty = true;
+            if let Some(waiting) = member.waiting.take() {
+                let _ = waiting.send(());
+            }
+        }
+    }
+}
+
+/// PROTOTYPE: the pipes of a tree of forked sandboxes. A guest's pipe moves
+/// here at its first fork: the data, and which sandboxes hold which end. A
+/// child is given its parent's ends ([`fork`](Self::fork)); a sandbox that
+/// ended gives its ends up ([`leave`](Self::leave)), which is what a reader
+/// in another sandbox sees as end of file.
+#[derive(Default)]
+pub struct SharedPipes(Mutex<PipeTable>);
+
+impl SharedPipes {
+    /// `child` starts with every pipe end `parent` holds now. Call it for
+    /// the same moment as the snapshot the child starts from.
+    pub fn fork(&self, parent: u64, child: u64) {
+        let mut table = self.0.lock().unwrap();
+        for pipe in table.pipes.values_mut() {
+            if pipe.readers.contains(&parent) {
+                pipe.readers.insert(child);
+            }
+            if pipe.writers.contains(&parent) {
+                pipe.writers.insert(child);
+            }
+        }
+        table.members.entry(child).or_default().dirty = true;
+    }
+
+    /// The sandbox ended: it holds no end any more.
+    pub fn leave(&self, member: u64) {
+        let mut table = self.0.lock().unwrap();
+        let ids: Vec<i32> = table.pipes.keys().copied().collect();
+        for id in ids {
+            let pipe = table.pipes.get_mut(&id).unwrap();
+            if pipe.readers.remove(&member) | pipe.writers.remove(&member) {
+                table.touch(id);
+            }
+        }
+        table
+            .pipes
+            .retain(|_, p| !(p.readers.is_empty() && p.writers.is_empty()));
+        table.members.remove(&member);
+    }
+
+    fn adopt(&self, member: u64, data: Vec<u8>, ends: i32) -> i32 {
+        let mut table = self.0.lock().unwrap();
+        table.next_pipe += 1;
+        let id = table.next_pipe;
+        let mut pipe = Pipe {
+            data: data.into(),
+            ..Pipe::default()
+        };
+        if ends & 1 != 0 {
+            pipe.readers.insert(member);
+        }
+        if ends & 2 != 0 {
+            pipe.writers.insert(member);
+        }
+        table.pipes.insert(id, pipe);
+        table.touch(id);
+        id
+    }
+
+    /// The count read (0: end of file) or a negative errno, then the data.
+    fn read(&self, member: u64, id: i32, max: i32) -> Vec<u8> {
+        let mut table = self.0.lock().unwrap();
+        let result = match table.pipes.get_mut(&id) {
+            Some(pipe) if pipe.readers.contains(&member) => {
+                let n = pipe.data.len().min(max.max(0) as usize);
+                if n > 0 {
+                    Ok(pipe.data.drain(..n).collect::<Vec<u8>>())
+                } else if pipe.writers.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err(EAGAIN)
+                }
+            }
+            _ => Err(EBADF),
+        };
+        match result {
+            Ok(data) => {
+                if !data.is_empty() {
+                    table.touch(id);
+                }
+                let mut reply = (data.len() as i32).to_le_bytes().to_vec();
+                reply.extend_from_slice(&data);
+                reply
+            }
+            Err(errno) => (-errno).to_le_bytes().to_vec(),
+        }
+    }
+
+    fn write(&self, member: u64, id: i32, data: &[u8]) -> i32 {
+        let mut table = self.0.lock().unwrap();
+        let n = match table.pipes.get_mut(&id) {
+            Some(pipe) if pipe.writers.contains(&member) => {
+                if pipe.readers.is_empty() {
+                    return -EPIPE;
+                }
+                let n = data
+                    .len()
+                    .min(PIPE_CAPACITY.saturating_sub(pipe.data.len()));
+                if n == 0 && !data.is_empty() {
+                    return -EAGAIN;
+                }
+                pipe.data.extend(&data[..n]);
+                n
+            }
+            _ => return -EBADF,
+        };
+        table.touch(id);
+        n as i32
+    }
+
+    fn close(&self, member: u64, id: i32, end: i32) -> i32 {
+        let mut table = self.0.lock().unwrap();
+        let Some(pipe) = table.pipes.get_mut(&id) else {
+            return -EBADF;
+        };
+        if end & 1 != 0 {
+            pipe.readers.remove(&member);
+        }
+        if end & 2 != 0 {
+            pipe.writers.remove(&member);
+        }
+        if pipe.readers.is_empty() && pipe.writers.is_empty() {
+            table.pipes.remove(&id);
+        } else {
+            table.touch(id);
+        }
+        0
+    }
+
+    /// Once something changed for `member`: the state of each of its pipes,
+    /// as (id, bits) entries after their count. Bits: 1 readable, 2
+    /// writable, 4 no writer left, 8 no reader left.
+    async fn wait(self: Arc<Self>, member: u64) -> Vec<u8> {
+        loop {
+            let waiting = {
+                let mut table = self.0.lock().unwrap();
+                let entry = table.members.entry(member).or_default();
+                if entry.dirty {
+                    entry.dirty = false;
+                    let mut reply = vec![0u8; 5];
+                    let mut count = 0i32;
+                    for (id, pipe) in &table.pipes {
+                        if !(pipe.readers.contains(&member) || pipe.writers.contains(&member)) {
+                            continue;
+                        }
+                        // Leave room in the guest's 4 KiB reply buffer.
+                        if count == 800 {
+                            break;
+                        }
+                        let (hup, err) = (pipe.writers.is_empty(), pipe.readers.is_empty());
+                        let bits = (!pipe.data.is_empty() || hup) as u8
+                            | ((pipe.data.len() < PIPE_CAPACITY || err) as u8) << 1
+                            | (hup as u8) << 2
+                            | (err as u8) << 3;
+                        reply.extend_from_slice(&id.to_le_bytes());
+                        reply.push(bits);
+                        count += 1;
+                    }
+                    reply[1..5].copy_from_slice(&count.to_le_bytes());
+                    return reply;
+                }
+                let (tx, rx) = oneshot::channel();
+                entry.waiting = Some(tx);
+                rx
+            };
+            let _ = waiting.await;
+        }
+    }
 }
 
 thread_local! {
@@ -79,6 +306,52 @@ pub(crate) fn register(
             Ok(park(&pending, h.wait(pid, options)))
         },
     )?;
+    let (h, pending) = (host.clone(), inbox.clone());
+    target.register_host_function(
+        "proc_child_event",
+        move || -> hyperlight_host::Result<Vec<u8>> { Ok(park(&pending, h.child_event())) },
+    )?;
+    if let Some((pipes, member)) = host.pipes() {
+        let p = pipes.clone();
+        target.register_host_function(
+            "pipe_adopt",
+            move |data: Vec<u8>, ends: i32| -> hyperlight_host::Result<i32> {
+                Ok(p.adopt(member, data, ends))
+            },
+        )?;
+        let p = pipes.clone();
+        target.register_host_function(
+            "pipe_read",
+            move |id: i32, max: i32| -> hyperlight_host::Result<Vec<u8>> {
+                Ok(p.read(member, id, max))
+            },
+        )?;
+        let p = pipes.clone();
+        target.register_host_function(
+            "pipe_write",
+            move |id: i32, data: Vec<u8>| -> hyperlight_host::Result<i32> {
+                Ok(p.write(member, id, &data))
+            },
+        )?;
+        let p = pipes.clone();
+        target.register_host_function(
+            "pipe_close",
+            move |id: i32, end: i32| -> hyperlight_host::Result<i32> {
+                Ok(p.close(member, id, end))
+            },
+        )?;
+        let pending = inbox.clone();
+        target.register_host_function(
+            "pipe_wait",
+            move || -> hyperlight_host::Result<Vec<u8>> {
+                let reply = pipes.clone().wait(member);
+                Ok(match pending.lock().unwrap().submit_reply(reply) {
+                    Ok(id) => pending_reply(id),
+                    Err(_) => done(-EAGAIN),
+                })
+            },
+        )?;
+    }
     target.register_host_function("proc_role", move || -> hyperlight_host::Result<i32> {
         Ok(host.take_is_child() as i32)
     })?;
