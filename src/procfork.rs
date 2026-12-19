@@ -5,7 +5,7 @@
 //! to snapshot the sandbox while that call is pending, start a second sandbox
 //! from the snapshot, and then complete the call with the child's id. In the
 //! second sandbox the call is cut short (`EINTR`), the kernel asks
-//! `proc_role`, and learns it is the child. `proc_wait` is the parent's
+//! `proc_role`, and learns it is the child and its id. `proc_wait` is the parent's
 //! `wait4()` for such a child.
 //!
 //! Set with [`set_fork_host`] on the thread that boots the sandbox, before
@@ -31,9 +31,10 @@ pub trait ForkHost: Send + Sync + 'static {
     /// `id << 16 | wait_status`, to 0 for `WNOHANG` with none ended, or to a
     /// negative errno (`-ECHILD`).
     fn wait(&self, pid: i32, options: i32) -> BoxFuture<'static, i32>;
-    /// Whether this sandbox was just started as the child of a fork. True
-    /// once, for the fork that made it.
-    fn take_is_child(&self) -> bool;
+    /// If this sandbox was just started as the child of a fork, the id its
+    /// parent was given for it; 0 otherwise. Nonzero once, for the fork
+    /// that made it.
+    fn take_child_id(&self) -> i32;
     /// Resolves to the id of a child that ended and was not reported here
     /// yet: what the kernel turns into the parent's `SIGCHLD`. Each child
     /// once. The default never resolves: no `SIGCHLD`.
@@ -42,9 +43,11 @@ pub trait ForkHost: Send + Sync + 'static {
     }
     /// `kill(pid, signal)` for a process in another sandbox of the fork
     /// tree: 0, or a negative errno (`-ESRCH`). Signal 0 only asks whether
-    /// it exists. A signal for this sandbox's own forked process is handed
-    /// to its kernel as a [`child_event`](Self::child_event) of
-    /// `0x10000 | signal`.
+    /// it exists. `pid` is a forked child's id, or the pid of this
+    /// sandbox's parent process as that one sees itself. The target's
+    /// kernel takes the signal as a [`child_event`](Self::child_event) of
+    /// `0x4000_0000 | pid << 8 | signal`, with `pid` the process's pid in
+    /// its own sandbox, or 0 for the process that sandbox was forked for.
     fn kill(&self, _pid: i32, _signal: i32) -> i32 {
         -3
     }
@@ -385,7 +388,7 @@ pub(crate) fn register(
         )?;
     }
     target.register_host_function("proc_role", move || -> hyperlight_host::Result<i32> {
-        Ok(host.take_is_child() as i32)
+        Ok(host.take_child_id())
     })?;
     Ok(())
 }

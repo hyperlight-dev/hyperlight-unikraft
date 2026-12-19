@@ -73,7 +73,10 @@ struct Node {
     /// This sandbox's id among the holders of the shared pipes.
     member: u64,
     fork_request: Mutex<Option<oneshot::Sender<i32>>>,
-    is_child: AtomicBool,
+    /// The id this sandbox's process was forked as; 0 for the first.
+    child_id: AtomicI32,
+    /// The sandbox that forked this one.
+    parent: Option<std::sync::Weak<Node>>,
     ended_tx: mpsc::UnboundedSender<(i32, i32)>,
     /// Ids of ended children, for SIGCHLD.
     event_tx: mpsc::UnboundedSender<i32>,
@@ -85,7 +88,7 @@ struct Node {
 }
 
 impl Node {
-    fn new(run: &Arc<Run>, is_child: bool) -> Arc<Self> {
+    fn new(run: &Arc<Run>, child_id: i32, parent: Option<&Arc<Node>>) -> Arc<Self> {
         let (ended_tx, ended_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
         Arc::new(Self {
@@ -96,7 +99,8 @@ impl Node {
             pipes: run.pipes.clone(),
             member: run.next_member.fetch_add(1, Ordering::SeqCst),
             fork_request: Mutex::default(),
-            is_child: AtomicBool::new(is_child),
+            child_id: AtomicI32::new(child_id),
+            parent: parent.map(Arc::downgrade),
             ended_tx,
             event_tx,
             event_rx: Arc::new(futures::lock::Mutex::new(event_rx)),
@@ -147,8 +151,8 @@ impl ForkHost for Handle {
     fn wait(&self, pid: i32, options: i32) -> BoxFuture<'static, i32> {
         Box::pin(self.0.clone().wait(pid, options))
     }
-    fn take_is_child(&self) -> bool {
-        self.0.is_child.swap(false, Ordering::SeqCst)
+    fn take_child_id(&self) -> i32 {
+        self.0.child_id.swap(0, Ordering::SeqCst)
     }
     fn child_event(&self) -> BoxFuture<'static, i32> {
         let events = self.0.event_rx.clone();
@@ -161,6 +165,19 @@ impl ForkHost for Handle {
     }
     fn kill(&self, pid: i32, signal: i32) -> i32 {
         const ESRCH: i32 = 3;
+        const SIGNAL_EVENT: i32 = 0x4000_0000;
+        if pid < 20000 {
+            // The parent process, by the pid it has in its own sandbox.
+            let Some(parent) = self.0.parent.as_ref().and_then(|p| p.upgrade()) else {
+                return -ESRCH;
+            };
+            if signal != 0 {
+                let _ = parent
+                    .event_tx
+                    .unbounded_send(SIGNAL_EVENT | pid << 8 | signal);
+            }
+            return 0;
+        }
         let Some(run) = self.0.run.upgrade() else {
             return -ESRCH;
         };
@@ -178,7 +195,7 @@ impl ForkHost for Handle {
                 }
             }
             _ => {
-                let _ = target.event_tx.unbounded_send(0x10000 | signal);
+                let _ = target.event_tx.unbounded_send(SIGNAL_EVENT | signal);
             }
         }
         0
@@ -252,7 +269,7 @@ fn run_sandbox(
                 let started = Instant::now();
                 let (booted, child_booted) = std::sync::mpsc::channel();
                 let (child_run, parent) = (run.clone(), node.clone());
-                let child_node = Node::new(&run, true);
+                let child_node = Node::new(&run, id, Some(&node));
                 // Nothing of the guest ran since the snapshot, so these are
                 // the ends the child's memory says it holds.
                 run.pipes.fork(node.member, child_node.member);
@@ -375,7 +392,7 @@ fn main() {
     let started = Instant::now();
     let status = run_sandbox(
         run.clone(),
-        Node::new(&run, false),
+        Node::new(&run, 0, None),
         builder,
         Some(code.map_or_else(|| Exec::Guest(command.join(" ")), Exec::Code)),
         None,
