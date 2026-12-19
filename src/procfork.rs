@@ -110,9 +110,23 @@ impl PipeTable {
 /// ended gives its ends up ([`leave`](Self::leave)), which is what a reader
 /// in another sandbox sees as end of file.
 #[derive(Default)]
-pub struct SharedPipes(Mutex<PipeTable>);
+pub struct SharedPipes(Mutex<PipeTable>, std::sync::atomic::AtomicU64);
 
 impl SharedPipes {
+    /// A count that moves whenever a pipe changes for a sandbox that waits
+    /// on it. An embedder that looks for a deadlock of the whole tree (every
+    /// sandbox [waiting only for the others](crate::AppSandbox::waits_only_for_others))
+    /// compares it with the value it read before it looked.
+    pub fn activity(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count an event outside the pipes that can wake a sandbox: a child
+    /// ended, a signal was sent, a sandbox started.
+    pub fn note_activity(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// `child` starts with every pipe end `parent` holds now. Call it for
     /// the same moment as the snapshot the child starts from.
     pub fn fork(&self, parent: u64, child: u64) {
@@ -126,6 +140,7 @@ impl SharedPipes {
             }
         }
         table.members.entry(child).or_default().dirty = true;
+        self.note_activity();
     }
 
     /// The sandbox ended: it holds no end any more.
@@ -136,12 +151,14 @@ impl SharedPipes {
             let pipe = table.pipes.get_mut(&id).unwrap();
             if pipe.readers.remove(&member) | pipe.writers.remove(&member) {
                 table.touch(id);
+                self.note_activity();
             }
         }
         table
             .pipes
             .retain(|_, p| !(p.readers.is_empty() && p.writers.is_empty()));
         table.members.remove(&member);
+        self.note_activity();
     }
 
     fn adopt(&self, member: u64, data: Vec<u8>, ends: i32) -> i32 {
@@ -160,6 +177,7 @@ impl SharedPipes {
         }
         table.pipes.insert(id, pipe);
         table.touch(id);
+        self.note_activity();
         id
     }
 
@@ -183,6 +201,7 @@ impl SharedPipes {
             Ok(data) => {
                 if !data.is_empty() {
                     table.touch(id);
+                    self.note_activity();
                 }
                 let mut reply = (data.len() as i32).to_le_bytes().to_vec();
                 reply.extend_from_slice(&data);
@@ -211,6 +230,7 @@ impl SharedPipes {
             _ => return -EBADF,
         };
         table.touch(id);
+        self.note_activity();
         n as i32
     }
 
@@ -229,6 +249,7 @@ impl SharedPipes {
             table.pipes.remove(&id);
         } else {
             table.touch(id);
+            self.note_activity();
         }
         0
     }
@@ -290,6 +311,15 @@ fn done(value: i32) -> Vec<u8> {
     reply
 }
 
+/// As [`park`], for a call the kernel keeps pending to hear of other
+/// sandboxes: it does not count as something that can still wake the guest.
+fn watch(inbox: &Arc<Mutex<Inbox>>, reply: BoxFuture<'static, Vec<u8>>) -> Vec<u8> {
+    match inbox.lock().unwrap().submit_watch_reply(reply) {
+        Ok(id) => pending_reply(id),
+        Err(_) => done(-11),
+    }
+}
+
 fn park(inbox: &Arc<Mutex<Inbox>>, result: BoxFuture<'static, i32>) -> Vec<u8> {
     match inbox
         .lock()
@@ -331,7 +361,10 @@ pub(crate) fn register(
     let (h, pending) = (host.clone(), inbox.clone());
     target.register_host_function(
         "proc_child_event",
-        move || -> hyperlight_host::Result<Vec<u8>> { Ok(park(&pending, h.child_event())) },
+        move || -> hyperlight_host::Result<Vec<u8>> {
+            let event = h.child_event();
+            Ok(watch(&pending, Box::pin(async move { done(event.await) })))
+        },
     )?;
     let h = host.clone();
     target.register_host_function(
@@ -379,11 +412,7 @@ pub(crate) fn register(
         target.register_host_function(
             "pipe_wait",
             move || -> hyperlight_host::Result<Vec<u8>> {
-                let reply = pipes.clone().wait(member);
-                Ok(match pending.lock().unwrap().submit_reply(reply) {
-                    Ok(id) => pending_reply(id),
-                    Err(_) => done(-EAGAIN),
-                })
+                Ok(watch(&pending, Box::pin(pipes.clone().wait(member))))
             },
         )?;
     }

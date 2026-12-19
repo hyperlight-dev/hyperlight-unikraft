@@ -59,6 +59,9 @@ pub(crate) struct Inbox {
     outstanding: HashMap<u64, AbortHandle>,
     queued: Vec<(u64, Operation)>,
     cleanup: HashMap<u64, CancelCleanup>,
+    /// Calls that wait for something another sandbox does (see
+    /// [`submit_watch_reply`](Self::submit_watch_reply)).
+    watches: std::collections::HashSet<u64>,
 }
 
 impl Inbox {
@@ -175,6 +178,26 @@ impl Inbox {
         !self.outstanding.is_empty()
     }
 
+    /// As [`submit_reply`](Self::submit_reply), for a call the guest keeps
+    /// pending at all times to hear of what other sandboxes do. Such a call
+    /// alone does not mean the guest can still be woken:
+    /// [`only_watches_pending`](Self::only_watches_pending).
+    pub fn submit_watch_reply(
+        &mut self,
+        reply: impl std::future::Future<Output = Vec<u8>> + Send + 'static,
+    ) -> Result<u64, String> {
+        let id = self.submit_reply(reply)?;
+        self.watches.insert(id);
+        Ok(id)
+    }
+
+    /// Whether nothing is pending but watch calls.
+    pub fn only_watches_pending(&mut self) -> bool {
+        let outstanding = &self.outstanding;
+        self.watches.retain(|id| outstanding.contains_key(id));
+        self.watches.len() == self.outstanding.len()
+    }
+
     /// Keep newly created resources owned until the guest consumes the reply.
     pub fn submit_owned_reply(
         &mut self,
@@ -237,6 +260,10 @@ impl PendingCalls {
 
     pub fn is_pending(&self) -> bool {
         self.inbox.lock().unwrap().is_pending()
+    }
+
+    pub fn only_watches_pending(&self) -> bool {
+        self.inbox.lock().unwrap().only_watches_pending()
     }
 
     /// Only the earliest scheduler deadline matters. Recording it costs

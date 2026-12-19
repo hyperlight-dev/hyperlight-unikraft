@@ -56,6 +56,10 @@ struct Run {
     boot_us: AtomicUsize,
     pipes: Arc<SharedPipes>,
     next_member: std::sync::atomic::AtomicU64,
+    /// Every sandbox still running, by pipe member id, for the deadlock
+    /// check.
+    live: Mutex<std::collections::HashMap<u64, Arc<Node>>>,
+    deadlocked: AtomicBool,
     /// The sandboxes of forked processes still running, by process id.
     nodes: Mutex<std::collections::HashMap<i32, Arc<Node>>>,
 }
@@ -63,6 +67,9 @@ struct Run {
 /// One sandbox's side of fork and wait.
 struct Node {
     run: std::sync::Weak<Run>,
+    /// The run's activity count when this sandbox was last found waiting
+    /// only for the others; u64::MAX when it was not.
+    idle_at: std::sync::atomic::AtomicU64,
     /// SIGKILL was sent: the sandbox is ended from outside.
     killed: AtomicBool,
     /// Stops the guest where it is, for a SIGKILL while it runs.
@@ -93,6 +100,7 @@ impl Node {
         let (event_tx, event_rx) = mpsc::unbounded();
         Arc::new(Self {
             run: Arc::downgrade(run),
+            idle_at: std::sync::atomic::AtomicU64::new(u64::MAX),
             killed: AtomicBool::new(false),
             interrupt: Mutex::default(),
             wait_status: Mutex::default(),
@@ -175,6 +183,7 @@ impl ForkHost for Handle {
                 let _ = parent
                     .event_tx
                     .unbounded_send(SIGNAL_EVENT | pid << 8 | signal);
+                self.0.pipes.note_activity();
             }
             return 0;
         }
@@ -196,6 +205,7 @@ impl ForkHost for Handle {
             }
             _ => {
                 let _ = target.event_tx.unbounded_send(SIGNAL_EVENT | signal);
+                self.0.pipes.note_activity();
             }
         }
         0
@@ -228,6 +238,8 @@ fn run_sandbox(
         }
         let mut sandbox: AppSandbox = builder.boot().map_err(|e| e.to_string())?;
         *node.interrupt.lock().unwrap() = Some(sandbox.interrupt_handle());
+        run.live.lock().unwrap().insert(node.member, node.clone());
+        run.pipes.note_activity();
         if let Some(booted) = booted {
             let _ = booted.send(());
         }
@@ -249,6 +261,9 @@ fn run_sandbox(
             // `step` would wait for the fork call to complete, which only this
             // loop can do, so wait in short slices. A real version would be
             // woken by the request.
+            // Read before the step: anything that happens from here on makes
+            // an "idle" found below stale.
+            let seen = run.pipes.activity();
             let yielded = sandbox
                 .step_until(Instant::now() + Duration::from_micros(200))
                 .await;
@@ -259,6 +274,31 @@ fn run_sandbox(
             }
             let yielded = yielded.map_err(|e| e.to_string())?;
             let request = node.fork_request.lock().unwrap().take();
+            // A sandbox that waits only for the others is not deadlocked by
+            // itself. The tree is, once every sandbox was found so with
+            // nothing having happened since.
+            let idle = request.is_none()
+                && matches!(yielded, Yield::Blocked { .. })
+                && sandbox.waits_only_for_others();
+            node.idle_at
+                .store(if idle { seen } else { u64::MAX }, Ordering::SeqCst);
+            if idle {
+                let now = run.pipes.activity();
+                let live = run.live.lock().unwrap();
+                if live
+                    .values()
+                    .all(|n| n.idle_at.load(Ordering::SeqCst) == now)
+                {
+                    run.deadlocked.store(true, Ordering::SeqCst);
+                }
+            }
+            if run.deadlocked.load(Ordering::SeqCst) {
+                return Err(
+                    "the guests are deadlocked: every sandbox waits for another, with no timer \
+                     pending and no host socket that could wake one"
+                        .into(),
+                );
+            }
             if let Some(done) = request {
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
                 let started = Instant::now();
@@ -307,6 +347,11 @@ fn run_sandbox(
                         .unwrap_or((status & 0xff) << 8);
                     let _ = parent.ended_tx.unbounded_send((id, wait_status));
                     let _ = parent.event_tx.unbounded_send(id);
+                    // Only now does it stop counting as running: the deadlock
+                    // check must not see the tree without it before its
+                    // parent can hear of its end.
+                    child_run.live.lock().unwrap().remove(&member);
+                    child_run.pipes.note_activity();
                 });
                 // As after fork(): the parent goes on once the child exists.
                 let answer = if child_booted.recv().is_ok() { id } else { -11 };

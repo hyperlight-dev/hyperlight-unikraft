@@ -3770,6 +3770,16 @@ impl AppSandbox {
         self.config.has_driver()
     }
 
+    /// PROTOTYPE: after a step that returned [`Yield::Blocked`], whether
+    /// nothing of this sandbox's own can wake the guest: no timer, no
+    /// socket, and no host call pending but the ones its kernel keeps to
+    /// hear of other sandboxes (a shared pipe, a forked child). Alone such a
+    /// guest is deadlocked; among the sandboxes of a fork it is so only if
+    /// all the others are in this state too and nothing is on its way.
+    pub fn waits_only_for_others(&self) -> bool {
+        self.async_calls.only_watches_pending() && !self.config.can_wake()
+    }
+
     /// Let the guest see its console as a terminal where this process's
     /// stdio is one and the output is echoed to it, or not.  Off until
     /// turned on ([`SandboxBuilder::console_terminal`]): what a runtime
