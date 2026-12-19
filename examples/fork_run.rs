@@ -62,7 +62,16 @@ struct Run {
     deadlocked: AtomicBool,
     /// The sandboxes of forked processes still running, by process id.
     nodes: Mutex<std::collections::HashMap<i32, Arc<Node>>>,
+    /// Forked processes that ended and were not waited for yet: kill()
+    /// still finds them, as it does a zombie.
+    zombies: Mutex<std::collections::HashSet<i32>>,
 }
+
+/// How many sandboxes one run may have at a time: fork() fails with EAGAIN
+/// beyond it, as at a process limit.
+const MAX_LIVE: usize = 256;
+/// How many signals and child ends may wait for one sandbox to take them.
+const MAX_EVENTS: usize = 4096;
 
 /// One sandbox's side of fork and wait.
 struct Node {
@@ -92,6 +101,11 @@ struct Node {
     /// Children that ended and were not waited for yet: (id, wait status).
     ended: Mutex<Vec<(i32, i32)>>,
     running: AtomicUsize,
+    /// Events sent and not yet handed to the guest: with one on its way the
+    /// sandbox is about to do something, however idle it looks.
+    events_pending: AtomicUsize,
+    /// The sandbox is over.
+    gone: AtomicBool,
 }
 
 impl Node {
@@ -115,7 +129,24 @@ impl Node {
             ended_rx: futures::lock::Mutex::new(ended_rx),
             ended: Mutex::default(),
             running: AtomicUsize::new(0),
+            events_pending: AtomicUsize::new(0),
+            gone: AtomicBool::new(false),
         })
+    }
+
+    /// Queue a child's end or a signal for the guest; false when too many
+    /// already wait.
+    fn send_event(&self, event: i32) -> bool {
+        if self.events_pending.fetch_add(1, Ordering::SeqCst) >= MAX_EVENTS {
+            self.events_pending.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        let sent = self.event_tx.unbounded_send(event).is_ok();
+        if !sent {
+            self.events_pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.pipes.note_activity();
+        sent
     }
 
     async fn wait(self: Arc<Self>, pid: i32, options: i32) -> i32 {
@@ -126,7 +157,10 @@ impl Node {
                 let mut ended = self.ended.lock().unwrap();
                 if let Some(at) = ended.iter().position(|(id, _)| pid == -1 || *id == pid) {
                     let (id, status) = ended.remove(at);
-                    return id << 16 | status;
+                    if let Some(run) = self.run.upgrade() {
+                        run.zombies.lock().unwrap().remove(&id);
+                    }
+                    return id << 16 | (status & 0xffff);
                 }
             }
             if self.running.load(Ordering::SeqCst) == 0 {
@@ -134,8 +168,9 @@ impl Node {
             }
             let mut receiver = self.ended_rx.lock().await;
             let next = if options & WNOHANG != 0 {
-                match receiver.try_next() {
-                    Ok(next) => next,
+                // Nothing yet, or no child left to send one: no child ended.
+                match receiver.try_recv() {
+                    Ok(next) => Some(next),
                     Err(_) => return 0,
                 }
             } else {
@@ -163,27 +198,37 @@ impl ForkHost for Handle {
         self.0.child_id.swap(0, Ordering::SeqCst)
     }
     fn child_event(&self) -> BoxFuture<'static, i32> {
-        let events = self.0.event_rx.clone();
+        let node = self.0.clone();
         Box::pin(async move {
-            match events.lock().await.next().await {
-                Some(id) => id,
+            let next = node.event_rx.lock().await.next().await;
+            match next {
+                Some(id) => {
+                    node.events_pending.fetch_sub(1, Ordering::SeqCst);
+                    id
+                }
                 None => futures::future::pending().await,
             }
         })
     }
     fn kill(&self, pid: i32, signal: i32) -> i32 {
         const ESRCH: i32 = 3;
+        const EAGAIN: i32 = 11;
+        const EINVAL: i32 = 22;
         const SIGNAL_EVENT: i32 = 0x4000_0000;
+        // Both come from the guest and go into another guest's event word.
+        if !(0..=64).contains(&signal) {
+            return -EINVAL;
+        }
         if pid < 20000 {
             // The parent process, by the pid it has in its own sandbox.
             let Some(parent) = self.0.parent.as_ref().and_then(|p| p.upgrade()) else {
                 return -ESRCH;
             };
-            if signal != 0 {
-                let _ = parent
-                    .event_tx
-                    .unbounded_send(SIGNAL_EVENT | pid << 8 | signal);
-                self.0.pipes.note_activity();
+            if !(1..=0xffff).contains(&pid) || parent.gone.load(Ordering::SeqCst) {
+                return -ESRCH;
+            }
+            if signal != 0 && !parent.send_event(SIGNAL_EVENT | pid << 8 | signal) {
+                return -EAGAIN;
             }
             return 0;
         }
@@ -191,7 +236,13 @@ impl ForkHost for Handle {
             return -ESRCH;
         };
         let Some(target) = run.nodes.lock().unwrap().get(&pid).cloned() else {
-            return -ESRCH;
+            // Ended and not waited for yet: there to be signalled, to no
+            // effect.
+            return if run.zombies.lock().unwrap().contains(&pid) {
+                0
+            } else {
+                -ESRCH
+            };
         };
         match signal {
             0 => {}
@@ -199,13 +250,17 @@ impl ForkHost for Handle {
             // yields to its kernel.
             9 => {
                 target.killed.store(true, Ordering::SeqCst);
+                // It is on its way out, whatever it was last seen doing.
+                target.idle_at.store(u64::MAX, Ordering::SeqCst);
                 if let Some(interrupt) = target.interrupt.lock().unwrap().as_ref() {
                     interrupt.kill();
                 }
+                self.0.pipes.note_activity();
             }
             _ => {
-                let _ = target.event_tx.unbounded_send(SIGNAL_EVENT | signal);
-                self.0.pipes.note_activity();
+                if !target.send_event(SIGNAL_EVENT | signal) {
+                    return -EAGAIN;
+                }
             }
         }
         0
@@ -279,16 +334,18 @@ fn run_sandbox(
             // nothing having happened since.
             let idle = request.is_none()
                 && matches!(yielded, Yield::Blocked { .. })
-                && sandbox.waits_only_for_others();
+                && sandbox.waits_only_for_others()
+                && node.events_pending.load(Ordering::SeqCst) == 0;
             node.idle_at
                 .store(if idle { seen } else { u64::MAX }, Ordering::SeqCst);
             if idle {
                 let now = run.pipes.activity();
                 let live = run.live.lock().unwrap();
-                if live
-                    .values()
-                    .all(|n| n.idle_at.load(Ordering::SeqCst) == now)
-                {
+                if live.values().all(|n| {
+                    n.idle_at.load(Ordering::SeqCst) == now
+                        && n.events_pending.load(Ordering::SeqCst) == 0
+                        && !n.killed.load(Ordering::SeqCst)
+                }) {
                     run.deadlocked.store(true, Ordering::SeqCst);
                 }
             }
@@ -299,10 +356,26 @@ fn run_sandbox(
                         .into(),
                 );
             }
-            if let Some(done) = request {
+            'fork: {
+                let Some(done) = request else {
+                    break 'fork;
+                };
+                const EAGAIN: i32 = 11;
+                if run.live.lock().unwrap().len() >= MAX_LIVE {
+                    let _ = done.send(-EAGAIN);
+                    break 'fork;
+                }
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
                 let started = Instant::now();
-                let snapshot = sandbox.snapshot().map_err(|e| e.to_string())?;
+                // fork() fails; the process that asked goes on.
+                let snapshot = match sandbox.snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => {
+                        eprintln!("fork_run: fork: snapshot: {e}");
+                        let _ = done.send(-EAGAIN);
+                        break 'fork;
+                    }
+                };
                 let snapshot_took = started.elapsed();
                 run.snapshot_us
                     .fetch_add(snapshot_took.as_micros() as usize, Ordering::SeqCst);
@@ -335,7 +408,15 @@ fn run_sandbox(
                         eprintln!("fork_run: child {id}: {e}");
                         255
                     });
+                    child_node.gone.store(true, Ordering::SeqCst);
                     child_run.pipes.leave(member);
+                    if child_node.interrupt.lock().unwrap().is_none() {
+                        // It never started: fork() failed in the parent,
+                        // which has no such child to hear of.
+                        child_run.nodes.lock().unwrap().remove(&id);
+                        return;
+                    }
+                    child_run.zombies.lock().unwrap().insert(id);
                     child_run.nodes.lock().unwrap().remove(&id);
                     // What the guest said of its end; without that (the
                     // sandbox failed), its exit code.
@@ -346,7 +427,12 @@ fn run_sandbox(
                         .take()
                         .unwrap_or((status & 0xff) << 8);
                     let _ = parent.ended_tx.unbounded_send((id, wait_status));
-                    let _ = parent.event_tx.unbounded_send(id);
+                    // Past any limit: a child's end must not be lost.
+                    parent.events_pending.fetch_add(1, Ordering::SeqCst);
+                    if parent.event_tx.unbounded_send(id).is_err() {
+                        parent.events_pending.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    child_run.pipes.note_activity();
                     // Only now does it stop counting as running: the deadlock
                     // check must not see the tree without it before its
                     // parent can hear of its end.
@@ -354,7 +440,12 @@ fn run_sandbox(
                     child_run.pipes.note_activity();
                 });
                 // As after fork(): the parent goes on once the child exists.
-                let answer = if child_booted.recv().is_ok() { id } else { -11 };
+                let answer = if child_booted.recv().is_ok() {
+                    id
+                } else {
+                    node.running.fetch_sub(1, Ordering::SeqCst);
+                    -EAGAIN
+                };
                 run.boot_us
                     .fetch_add(started.elapsed().as_micros() as usize, Ordering::SeqCst);
                 run.forks.fetch_add(1, Ordering::SeqCst);

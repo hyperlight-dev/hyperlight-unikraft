@@ -67,6 +67,8 @@ const EBADF: i32 = 9;
 const EPIPE: i32 = 32;
 /// As a Linux pipe's default buffer.
 const PIPE_CAPACITY: usize = 65536;
+/// How many pipes one tree of sandboxes may share at a time.
+const MAX_PIPES: usize = 16384;
 
 #[derive(Default)]
 struct Pipe {
@@ -162,7 +164,17 @@ impl SharedPipes {
     }
 
     fn adopt(&self, member: u64, data: Vec<u8>, ends: i32) -> i32 {
+        const EINVAL: i32 = 22;
+        const ENFILE: i32 = 23;
         let mut table = self.0.lock().unwrap();
+        // A pipe nobody holds would never be freed, and a guest's pipe never
+        // holds more than its capacity.
+        if ends & 3 == 0 || data.len() > PIPE_CAPACITY {
+            return -EINVAL;
+        }
+        if table.pipes.len() >= MAX_PIPES {
+            return -ENFILE;
+        }
         table.next_pipe += 1;
         let id = table.next_pipe;
         let mut pipe = Pipe {
@@ -350,10 +362,10 @@ pub(crate) fn register(
             // A wait that is not to block is answered in the same exit.
             use futures::FutureExt;
             let mut wait = h.wait(pid, options);
-            if options & 1 != 0 {
-                if let Some(now) = (&mut wait).now_or_never() {
-                    return Ok(done(now));
-                }
+            if options & 1 != 0
+                && let Some(now) = (&mut wait).now_or_never()
+            {
+                return Ok(done(now));
             }
             Ok(park(&pending, wait))
         },
@@ -414,6 +426,14 @@ pub(crate) fn register(
             move || -> hyperlight_host::Result<Vec<u8>> {
                 Ok(watch(&pending, Box::pin(pipes.clone().wait(member))))
             },
+        )?;
+    } else {
+        // No shared pipes: the kernel keeps each pipe, and a forked sandbox
+        // gets a copy of it like everything else in its memory.
+        const ENOSYS: i32 = 38;
+        target.register_host_function(
+            "pipe_adopt",
+            move |_data: Vec<u8>, _ends: i32| -> hyperlight_host::Result<i32> { Ok(-ENOSYS) },
         )?;
     }
     target.register_host_function("proc_role", move || -> hyperlight_host::Result<i32> {
