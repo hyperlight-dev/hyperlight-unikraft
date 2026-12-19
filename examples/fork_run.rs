@@ -164,7 +164,11 @@ fn run_sandbox(
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        set_fork_host(Some(Arc::new(Handle(node.clone()))));
+        // FORK_RUN_NOFORK: the baseline, where the kernel's fork call is
+        // refused and fork() fails as without this prototype.
+        if std::env::var_os("FORK_RUN_NOFORK").is_none() {
+            set_fork_host(Some(Arc::new(Handle(node.clone()))));
+        }
         let mut sandbox: AppSandbox = builder.boot().map_err(|e| e.to_string())?;
         if let Some(booted) = booted {
             let _ = booted.send(());
@@ -250,6 +254,7 @@ fn main() {
     let usage = "usage: fork_run ROOTFS.cpio [--scratch-mb N] [--net] [--mount HOST:GUEST] [--env K=V] [--stats] -- COMMAND";
     let rootfs = args.next().expect(usage);
     let (mut config, mut stats, mut command) = (Config::default(), false, Vec::new());
+    let mut code = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scratch-mb" => config.scratch_mb = args.next().and_then(|n| n.parse().ok()),
@@ -264,6 +269,11 @@ fn main() {
                 let pair = args.next().expect(usage);
                 let (key, value) = pair.split_once('=').expect(usage);
                 config.env.push((key.into(), value.into()));
+            }
+            // Run a file of code with the image's driver, not a command.
+            "--code" => {
+                code =
+                    Some(std::fs::read_to_string(args.next().expect(usage)).expect("read the code"))
             }
             "--" => {
                 command = args.by_ref().collect();
@@ -302,7 +312,7 @@ fn main() {
         run.clone(),
         Node::new(&run, false),
         builder,
-        Some(Exec::Guest(command.join(" "))),
+        Some(code.map_or_else(|| Exec::Guest(command.join(" ")), Exec::Code)),
         None,
     );
     if stats {
