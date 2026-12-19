@@ -252,9 +252,20 @@ impl ForkHost for Handle {
                 target.killed.store(true, Ordering::SeqCst);
                 // It is on its way out, whatever it was last seen doing.
                 target.idle_at.store(u64::MAX, Ordering::SeqCst);
-                if let Some(interrupt) = target.interrupt.lock().unwrap().as_ref() {
-                    interrupt.kill();
-                }
+                // A kill that finds the guest between two runs is dropped
+                // (it has nothing to stop), and a guest that never waits is
+                // never between two runs for this side to see. So keep at
+                // it until one lands or the sandbox is over.
+                let victim = target.clone();
+                std::thread::spawn(move || {
+                    while !victim.gone.load(Ordering::SeqCst) {
+                        let handle = victim.interrupt.lock().unwrap().clone();
+                        if handle.is_some_and(|h| h.kill()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
                 self.0.pipes.note_activity();
             }
             _ => {
@@ -291,13 +302,31 @@ fn run_sandbox(
         if std::env::var_os("FORK_RUN_NOFORK").is_none() {
             set_fork_host(Some(Arc::new(Handle(node.clone()))));
         }
-        let mut sandbox: AppSandbox = builder.boot().map_err(|e| e.to_string())?;
+        // A sandbox started from a snapshot runs its guest until that first
+        // waits, inside `boot`. The one who waits for it to exist is told as
+        // soon as it can be stopped, not after: a forked child may compute
+        // for long, or for ever, before it waits for anything.
+        let builder = {
+            let node = node.clone();
+            builder.on_interrupt_handle(move |handle| {
+                *node.interrupt.lock().unwrap() = Some(handle);
+                if let Some(booted) = booted {
+                    let _ = booted.send(());
+                }
+            })
+        };
+        let mut sandbox: AppSandbox = match builder.boot() {
+            Ok(sandbox) => sandbox,
+            // SIGKILL in that first run.
+            Err(_) if node.killed.load(Ordering::SeqCst) => {
+                *node.wait_status.lock().unwrap() = Some(9);
+                return Ok(137);
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         *node.interrupt.lock().unwrap() = Some(sandbox.interrupt_handle());
         run.live.lock().unwrap().insert(node.member, node.clone());
         run.pipes.note_activity();
-        if let Some(booted) = booted {
-            let _ = booted.send(());
-        }
         if workload.is_some() && std::env::var_os("FORK_RUN_BASELINE").is_some() {
             // A first snapshot copies every page the guest has touched; later
             // ones only what changed since. Paying it here keeps it out of
@@ -387,16 +416,18 @@ fn run_sandbox(
                 // the ends the child's memory says it holds.
                 run.pipes.fork(node.member, child_node.member);
                 node.running.fetch_add(1, Ordering::SeqCst);
+                // Known from now on: to kill(), and to the deadlock check,
+                // which must not find the tree without it while it starts.
+                run.nodes.lock().unwrap().insert(id, child_node.clone());
+                run.live
+                    .lock()
+                    .unwrap()
+                    .insert(child_node.member, child_node.clone());
                 std::thread::spawn(move || {
                     let builder = child_run
                         .config
                         .apply(SandboxBuilder::from_snapshot(snapshot), false);
                     let member = child_node.member;
-                    child_run
-                        .nodes
-                        .lock()
-                        .unwrap()
-                        .insert(id, child_node.clone());
                     let status = run_sandbox(
                         child_run.clone(),
                         child_node.clone(),
@@ -414,6 +445,8 @@ fn run_sandbox(
                         // It never started: fork() failed in the parent,
                         // which has no such child to hear of.
                         child_run.nodes.lock().unwrap().remove(&id);
+                        child_run.live.lock().unwrap().remove(&member);
+                        child_run.pipes.note_activity();
                         return;
                     }
                     child_run.zombies.lock().unwrap().insert(id);
@@ -439,7 +472,8 @@ fn run_sandbox(
                     child_run.live.lock().unwrap().remove(&member);
                     child_run.pipes.note_activity();
                 });
-                // As after fork(): the parent goes on once the child exists.
+                // As after fork(): the parent goes on once the child exists,
+                // which is before the child has run.
                 let answer = if child_booted.recv().is_ok() {
                     id
                 } else {
