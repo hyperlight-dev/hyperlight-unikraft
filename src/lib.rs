@@ -55,6 +55,8 @@ mod errno;
 pub mod fuzzing;
 mod hostconsole;
 mod hostfs;
+mod procfork;
+pub use procfork::{ForkHost, set_fork_host};
 mod hostnet;
 pub mod net_policy;
 mod profile;
@@ -1849,6 +1851,7 @@ impl GuestConfig {
             },
         )?;
         let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        procfork::register(target, &self.async_inbox)?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
