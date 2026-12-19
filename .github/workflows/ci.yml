@@ -137,6 +137,19 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Command API clippy
+        run: cargo clippy --all-targets --locked --features command -- -D warnings
+
+      - name: Public API feature gates
+        run: cargo test --doc --locked
+
+      - name: Host protocol feature gates
+        run: |
+          cargo check --locked --lib --no-default-features
+          cargo check --locked --lib --no-default-features --features command
+          cargo test --locked --lib --features fuzzing command_handlers_require_the_feature
+          cargo test --locked --lib --features fuzzing,command command_handlers_require_the_feature
+
       - name: License headers
         run: ./dev/check-license-headers.sh
 
@@ -179,6 +192,12 @@ jobs:
 
       - name: Unit tests
         run: cargo test --lib --locked
+
+      - name: Command API clippy
+        run: cargo clippy --all-targets --locked --features command -- -D warnings
+
+      - name: Command API unit tests
+        run: cargo test --lib --locked --features command
 
   # ── Spell check ──────────────────────────────────────────────
   typos:
@@ -338,6 +357,16 @@ jobs:
       # `just test` sets the WHP surrogate pool and thread count on Windows.
       - name: cargo test
         run: just test --locked
+
+      - name: Command API tests
+        run: cargo test --locked --features command --lib --test command --test cpio --test restore_host_calls
+        env:
+          RUST_TEST_THREADS: 4
+          HYPERLIGHT_MAX_SURROGATES: 8
+          HYPERLIGHT_INITIAL_SURROGATES: 0
+
+      - name: Command API doctests
+        run: cargo test --locked --features command --doc
 
   # ── Static Linux binaries ───────────────────────────────────
   # The Linux release and dev binaries are static musl builds (release.yml,

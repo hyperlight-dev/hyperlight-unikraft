@@ -101,8 +101,22 @@ impl HostCalls {
                 .map_err(crate::Error::Wait)?,
         };
         let profile = profile::Profile::new();
-        hostfs::register(&mut calls, mounts, &profile, &inbox)?;
-        hostnet::register(&mut calls, &net, &profile, &inbox)?;
+        hostfs::register(
+            &mut calls,
+            mounts,
+            &profile,
+            &inbox,
+            #[cfg(feature = "command")]
+            &Arc::default(),
+        )?;
+        hostnet::register(
+            &mut calls,
+            &net,
+            &profile,
+            &inbox,
+            #[cfg(feature = "command")]
+            &Arc::default(),
+        )?;
         Ok(calls)
     }
 
@@ -215,6 +229,26 @@ mod tests {
     use ParameterValue::{Int, String as Text, VecBytes};
 
     #[test]
+    fn command_handlers_require_the_feature() {
+        let config = crate::GuestConfig::new(String::new(), None, 0, 0, vec![], None, None, None);
+        let mut calls = HostCalls::new(&[], None, None).unwrap();
+        config.register(&mut calls).unwrap();
+        let commands = calls
+            .names()
+            .filter(|name| name.starts_with("Command") || name.starts_with("Execution"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            !commands.is_empty(),
+            cfg!(feature = "command"),
+            "{commands:?}"
+        );
+        assert_eq!(
+            calls.call("CommandServiceVersion", vec![]).is_ok(),
+            cfg!(feature = "command")
+        );
+    }
+
+    #[test]
     fn incompatible_async_initialization_cannot_enable_submissions() {
         let config = crate::GuestConfig::new(
             String::new(),
@@ -245,6 +279,71 @@ mod tests {
             .call("AsyncHostCallInit", vec![ParameterValue::ULong(1)])
             .unwrap();
         assert!(config.async_inbox.lock().unwrap().check_capacity(1).is_ok());
+    }
+
+    #[cfg(feature = "command")]
+    #[test]
+    fn filesystem_try_calls_remain_owned_and_unpolled_until_the_command_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::GuestConfig::new(
+            String::new(),
+            None,
+            0,
+            0,
+            vec![Mount::rw(dir.path(), "/mnt")],
+            None,
+            None,
+            None,
+        );
+        let mut calls = HostCalls::new(&[], None, None).unwrap();
+        config.register(&mut calls).unwrap();
+        config.async_inbox.lock().unwrap().negotiated = true;
+        let mut entries = Vec::new();
+        for name in ["first", "second"] {
+            let (id, entry) = config
+                .executions
+                .create(
+                    &config.async_inbox,
+                    None,
+                    [false; 3],
+                    crate::command::execution::CommandMetadata {
+                        name: None,
+                        program: "/test".into(),
+                        args: vec![],
+                        cwd: None,
+                        env: Default::default(),
+                        stdio: [crate::command::Stdio::null(); 3],
+                    },
+                )
+                .unwrap();
+            calls
+                .call("ExecutionContext", vec![ParameterValue::ULong(id)])
+                .unwrap();
+            let reply = calls
+                .call("fs_mkdir_try", vec![Int(0), Text(name.into())])
+                .unwrap();
+            assert!(
+                matches!(reply, ReturnValue::VecBytes(ref bytes) if bytes.len() == 9 && bytes[0] == 2)
+            );
+            assert!(
+                !dir.path().join(name).exists(),
+                "filesystem work ran inside VM entry"
+            );
+            assert!(entry.inbox.lock().unwrap().is_pending());
+            entries.push(entry);
+        }
+        assert!(!config.async_inbox.lock().unwrap().is_pending());
+        calls.runtime.block_on(async {
+            let mut engine = PendingCalls::new(entries[1].inbox.clone());
+            futures::future::poll_fn(|cx| engine.poll_batch(cx))
+                .await
+                .unwrap();
+            engine.delivered();
+        });
+        assert!(dir.path().join("second").is_dir());
+        assert!(!dir.path().join("first").exists());
+        entries[0].inbox.lock().unwrap().clear();
+        assert!(!dir.path().join("first").exists());
     }
 
     #[test]

@@ -15,8 +15,22 @@ sha2 = "0.11"
 name = "hluk"
 path = "src/main.rs"
 
+[[example]]
+name = "basic_command"
+required-features = ["command"]
+
+[[example]]
+name = "sandbox_commands"
+required-features = ["command"]
+
+[[test]]
+name = "command"
+required-features = ["command"]
+
 [features]
 default = ["cli"]
+# Command API and host protocol support; embedded kernel support is unconditional.
+command = ["dep:serde", "dep:tempfile"]
 cli = [
     "cpio",
     # The registry and GitHub clients read tar archives too.
@@ -27,7 +41,6 @@ cli = [
     "dep:toml",
     "dep:ureq",
     "dep:flate2",
-    "dep:sha2",
 ]
 # Also target the Microsoft Hypervisor (Azure Linux / Mariner) on Linux, in
 # addition to the default KVM.  Off by default because enabling mshv3 opts the
@@ -44,6 +57,9 @@ fuzzing = []
 anyhow = "1"
 hyperlight-common = "0.20"
 serde_json = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+sha2 = "0.11"
+tempfile = { version = "3", optional = true }
 thiserror = "2"
 tracing = "0.1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
@@ -76,11 +92,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 # is pulled straight from the registry -- an HTTPS client, gzip and tar for
 # the one-layer image -- so a project runs on any host with no Docker.  The
 # sha2 that build.rs already uses checks the layer against its digest.
-serde = { version = "1", features = ["derive"], optional = true }
 toml = { version = "1", optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 flate2 = { version = "1", optional = true }
-sha2 = { version = "0.11", optional = true }
 
 # hyperlight-host's hypervisor backend is chosen at compile time by feature.
 # We keep every backend hyperlight supports reachable, but tune the default:
@@ -108,6 +122,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "io-std", "io-util"] }
 # To read the guest kernel's messages, Hyperlight's guest log, in tests.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # The Postcard codec tests' external byte chunks.

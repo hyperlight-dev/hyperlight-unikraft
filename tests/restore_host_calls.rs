@@ -15,6 +15,92 @@ fn python() -> SandboxBuilder {
         .echo_output(false)
 }
 
+#[test]
+fn snapshots_record_required_host_features() {
+    let mut sandbox = python().boot().unwrap();
+    for snapshot in [
+        sandbox.snapshot().unwrap(),
+        sandbox.snapshot_with_scratch_mb(256).unwrap(),
+    ] {
+        assert_eq!(
+            snapshot.metadata::<bool>("hluk.command-host").unwrap(),
+            cfg!(feature = "command").then_some(true)
+        );
+    }
+}
+
+#[cfg(not(feature = "command"))]
+#[test]
+fn command_dependent_snapshots_are_rejected_before_restore() {
+    let dir = common::temp_dir("command-disabled-snapshot");
+    let mut sandbox = python().boot().unwrap();
+    let snapshot = sandbox.snapshot().unwrap();
+    for namespace in ["hluk.commands", "hluk.command-host"] {
+        let marked = snapshot.with_metadata(namespace, &true).unwrap();
+        let error = SandboxBuilder::from_snapshot(marked.clone())
+            .boot()
+            .err()
+            .expect("command-dependent builder restore must fail");
+        assert!(error.to_string().contains("command feature"), "{error}");
+        let error = sandbox.restore(marked.clone()).unwrap_err();
+        assert!(error.to_string().contains("command feature"), "{error}");
+        hyperlight_unikraft::save_snapshot(&marked, dir.path()).unwrap();
+        let error = hyperlight_unikraft::load_snapshot(dir.path())
+            .err()
+            .expect("command-dependent disk snapshot must fail");
+        assert!(error.to_string().contains("command feature"), "{error}");
+    }
+}
+
+#[test]
+fn layered_command_images_report_the_required_loader() {
+    use sha2::{Digest, Sha256};
+
+    let dir = common::temp_dir("command-layer-guidance");
+    let mut sandbox = python().boot().unwrap();
+    hyperlight_unikraft::save_snapshot(&sandbox.snapshot().unwrap(), dir.path()).unwrap();
+    assert!(hyperlight_unikraft::load_snapshot(dir.path()).is_ok());
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("index.json")).unwrap()).unwrap();
+    let descriptor = &index["manifests"][0];
+    let digest = descriptor["digest"].as_str().unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("blobs").join(digest.replace(':', "/"))).unwrap(),
+    )
+    .unwrap();
+    for media in [
+        "application/vnd.hyperlight.unikraft.command-state.v1+json",
+        "application/vnd.hyperlight.unikraft.guest-manifest.v1+json",
+    ] {
+        let mut layered = manifest.clone();
+        let mut extension = layered["layers"][0].clone();
+        extension["mediaType"] = media.into();
+        layered["layers"].as_array_mut().unwrap().push(extension);
+        let bytes = serde_json::to_vec(&layered).unwrap();
+        let hex: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        std::fs::write(dir.path().join("blobs/sha256").join(&hex), &bytes).unwrap();
+        index["manifests"][0]["digest"] = format!("sha256:{hex}").into();
+        index["manifests"][0]["size"] = bytes.len().into();
+        std::fs::write(
+            dir.path().join("index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+        let error = hyperlight_unikraft::load_snapshot(dir.path())
+            .err()
+            .expect("command layers must not load as an app snapshot");
+        let guidance = if cfg!(feature = "command") {
+            "use load_command_snapshot"
+        } else {
+            "requires the command feature"
+        };
+        assert!(error.to_string().contains(guidance), "{error}");
+    }
+}
+
 fn script() -> String {
     format!(
         r#"{}

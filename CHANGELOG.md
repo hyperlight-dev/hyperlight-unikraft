@@ -7,10 +7,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `AppSandbox::set_network_policy` gives a sandbox reused across restores a policy per run (#368): set after the restore that starts a run, it decides that run's connects, sends and DNS questions, with nothing learned from earlier runs, and `Error::NetworkDisabled` for a sandbox booted without a network.
+- Opt-in [command API](docs/async-host-calls.md#command-process-trees):
+  `boot_commands()` launches executable process trees through the kernel, without
+  a driver. Each tree owns its host futures, sockets and timers, with async
+  lifecycle operations, named child lookup, and explicit parking/restoration.
+- Command pipes support Tokio and futures I/O, bounded backpressure, head/tail
+  capture and opt-in unbounded buffering. Poll I/O alongside the child's wait,
+  or use `wait_with_output()`. Unbounded collection can exhaust host memory.
+- [Command snapshots](docs/async-host-calls.md#command-snapshots) support independent
+  clones, in-place restore, compaction and checksummed OCI persistence. Capture
+  preserves the original execution; restored children start parked. Pending input
+  and retained data replies survive, but host-buffered output is not copied.
 
 ### Changed
 
 - `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
+- The `command` feature gates the command API and host implementation; kernel
+  support is unconditional and legacy app/driver APIs remain available.
+  Snapshots captured with the feature require it on restore.
+- Halt-report v2 carries execution ownership and lifecycle events. Command
+  protocol v12, command snapshot format v7 and snapshot contract 26 require
+  fresh snapshots.
 
 ## [v0.22.1]
 
