@@ -56,10 +56,19 @@ struct Run {
     boot_us: AtomicUsize,
     pipes: Arc<SharedPipes>,
     next_member: std::sync::atomic::AtomicU64,
+    /// The sandboxes of forked processes still running, by process id.
+    nodes: Mutex<std::collections::HashMap<i32, Arc<Node>>>,
 }
 
 /// One sandbox's side of fork and wait.
 struct Node {
+    run: std::sync::Weak<Run>,
+    /// SIGKILL was sent: the sandbox is ended from outside.
+    killed: AtomicBool,
+    /// Stops the guest where it is, for a SIGKILL while it runs.
+    interrupt: Mutex<Option<Arc<dyn hyperlight_host::hypervisor::InterruptHandle>>>,
+    /// The wait status the guest reported as its process ended.
+    wait_status: Mutex<Option<i32>>,
     pipes: Arc<SharedPipes>,
     /// This sandbox's id among the holders of the shared pipes.
     member: u64,
@@ -76,10 +85,14 @@ struct Node {
 }
 
 impl Node {
-    fn new(run: &Run, is_child: bool) -> Arc<Self> {
+    fn new(run: &Arc<Run>, is_child: bool) -> Arc<Self> {
         let (ended_tx, ended_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
         Arc::new(Self {
+            run: Arc::downgrade(run),
+            killed: AtomicBool::new(false),
+            interrupt: Mutex::default(),
+            wait_status: Mutex::default(),
             pipes: run.pipes.clone(),
             member: run.next_member.fetch_add(1, Ordering::SeqCst),
             fork_request: Mutex::default(),
@@ -146,6 +159,33 @@ impl ForkHost for Handle {
             }
         })
     }
+    fn kill(&self, pid: i32, signal: i32) -> i32 {
+        const ESRCH: i32 = 3;
+        let Some(run) = self.0.run.upgrade() else {
+            return -ESRCH;
+        };
+        let Some(target) = run.nodes.lock().unwrap().get(&pid).cloned() else {
+            return -ESRCH;
+        };
+        match signal {
+            0 => {}
+            // Not the guest's to refuse, and it may be in a loop that never
+            // yields to its kernel.
+            9 => {
+                target.killed.store(true, Ordering::SeqCst);
+                if let Some(interrupt) = target.interrupt.lock().unwrap().as_ref() {
+                    interrupt.kill();
+                }
+            }
+            _ => {
+                let _ = target.event_tx.unbounded_send(0x10000 | signal);
+            }
+        }
+        0
+    }
+    fn exited(&self, wait_status: i32) {
+        *self.0.wait_status.lock().unwrap() = Some(wait_status);
+    }
     fn pipes(&self) -> Option<(Arc<SharedPipes>, u64)> {
         Some((self.0.pipes.clone(), self.0.member))
     }
@@ -170,6 +210,7 @@ fn run_sandbox(
             set_fork_host(Some(Arc::new(Handle(node.clone()))));
         }
         let mut sandbox: AppSandbox = builder.boot().map_err(|e| e.to_string())?;
+        *node.interrupt.lock().unwrap() = Some(sandbox.interrupt_handle());
         if let Some(booted) = booted {
             let _ = booted.send(());
         }
@@ -193,8 +234,13 @@ fn run_sandbox(
             // woken by the request.
             let yielded = sandbox
                 .step_until(Instant::now() + Duration::from_micros(200))
-                .await
-                .map_err(|e| e.to_string())?;
+                .await;
+            if node.killed.load(Ordering::SeqCst) {
+                // SIGKILL: dropping the sandbox ends it, wherever it was.
+                *node.wait_status.lock().unwrap() = Some(9);
+                return Ok(137);
+            }
+            let yielded = yielded.map_err(|e| e.to_string())?;
             let request = node.fork_request.lock().unwrap().take();
             if let Some(done) = request {
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
@@ -216,14 +262,33 @@ fn run_sandbox(
                         .config
                         .apply(SandboxBuilder::from_snapshot(snapshot), false);
                     let member = child_node.member;
-                    let status =
-                        run_sandbox(child_run.clone(), child_node, builder, None, Some(booted))
-                            .unwrap_or_else(|e| {
-                                eprintln!("fork_run: child {id}: {e}");
-                                255
-                            });
+                    child_run
+                        .nodes
+                        .lock()
+                        .unwrap()
+                        .insert(id, child_node.clone());
+                    let status = run_sandbox(
+                        child_run.clone(),
+                        child_node.clone(),
+                        builder,
+                        None,
+                        Some(booted),
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("fork_run: child {id}: {e}");
+                        255
+                    });
                     child_run.pipes.leave(member);
-                    let _ = parent.ended_tx.unbounded_send((id, (status & 0xff) << 8));
+                    child_run.nodes.lock().unwrap().remove(&id);
+                    // What the guest said of its end; without that (the
+                    // sandbox failed), its exit code.
+                    let wait_status = child_node
+                        .wait_status
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or((status & 0xff) << 8);
+                    let _ = parent.ended_tx.unbounded_send((id, wait_status));
                     let _ = parent.event_tx.unbounded_send(id);
                 });
                 // As after fork(): the parent goes on once the child exists.

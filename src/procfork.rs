@@ -40,6 +40,17 @@ pub trait ForkHost: Send + Sync + 'static {
     fn child_event(&self) -> BoxFuture<'static, i32> {
         Box::pin(futures::future::pending())
     }
+    /// `kill(pid, signal)` for a process in another sandbox of the fork
+    /// tree: 0, or a negative errno (`-ESRCH`). Signal 0 only asks whether
+    /// it exists. A signal for this sandbox's own forked process is handed
+    /// to its kernel as a [`child_event`](Self::child_event) of
+    /// `0x10000 | signal`.
+    fn kill(&self, _pid: i32, _signal: i32) -> i32 {
+        -3
+    }
+    /// The forked process of this sandbox ends with this wait status; the
+    /// sandbox halts next.
+    fn exited(&self, _wait_status: i32) {}
     /// The pipes this sandbox shares with the others of its fork tree, and
     /// its member id there. `None`: pipes stay inside each sandbox, and one
     /// open across a fork becomes two unrelated copies.
@@ -310,6 +321,19 @@ pub(crate) fn register(
     target.register_host_function(
         "proc_child_event",
         move || -> hyperlight_host::Result<Vec<u8>> { Ok(park(&pending, h.child_event())) },
+    )?;
+    let h = host.clone();
+    target.register_host_function(
+        "proc_kill",
+        move |pid: i32, signal: i32| -> hyperlight_host::Result<i32> { Ok(h.kill(pid, signal)) },
+    )?;
+    let h = host.clone();
+    target.register_host_function(
+        "proc_exit",
+        move |status: i32| -> hyperlight_host::Result<i32> {
+            h.exited(status);
+            Ok(0)
+        },
     )?;
     if let Some((pipes, member)) = host.pipes() {
         let p = pipes.clone();
