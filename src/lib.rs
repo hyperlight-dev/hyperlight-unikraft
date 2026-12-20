@@ -3403,6 +3403,17 @@ impl AppSandbox {
                 )));
             }
         }
+        // A guest that is to be entered again at once would be, before the
+        // runtime has looked at its sockets and timers: one turn of it, or
+        // a guest thread that never waits keeps the answers to the others'
+        // host calls from ever becoming ready.
+        if self
+            .config
+            .next_wakeup_at()
+            .is_some_and(|at| at <= std::time::Instant::now())
+        {
+            tokio::task::yield_now().await;
+        }
         self.async_calls.set_timer(self.config.next_wakeup_at());
         if !self.async_calls.is_pending() && !self.config.can_wake() {
             if self.config.call_in_flight() || !self.has_driver() {
