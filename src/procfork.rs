@@ -35,6 +35,11 @@ pub trait ForkHost: Send + Sync + 'static {
     /// parent was given for it; 0 otherwise. Nonzero once, for the fork
     /// that made it.
     fn take_child_id(&self) -> i32;
+    /// The guest gave up the [`fork`](Self::fork) it last asked for, and
+    /// says so before the host runs again: a sandbox copied from this one
+    /// now would hold no thread to be the child. Dropping the future says
+    /// the same, later.
+    fn fork_cancelled(&self) {}
     /// Resolves to the id of a child that ended and was not reported here
     /// yet: what the kernel turns into the parent's `SIGCHLD`. Each child
     /// once. The default never resolves: no `SIGCHLD`.
@@ -463,6 +468,14 @@ pub(crate) fn register(
             move |_data: Vec<u8>, _ends: i32| -> hyperlight_host::Result<i32> { Ok(-ENOSYS) },
         )?;
     }
+    let h = host.clone();
+    target.register_host_function(
+        "proc_fork_cancel",
+        move || -> hyperlight_host::Result<i32> {
+            h.fork_cancelled();
+            Ok(0)
+        },
+    )?;
     target.register_host_function("proc_role", move || -> hyperlight_host::Result<i32> {
         Ok(host.take_child_id())
     })?;

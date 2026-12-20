@@ -208,6 +208,12 @@ impl ForkHost for Handle {
     fn take_child_id(&self) -> i32 {
         self.0.child_id.swap(0, Ordering::SeqCst)
     }
+    fn fork_cancelled(&self) {
+        let dropped = self.0.fork_request.lock().unwrap().take();
+        if dropped.is_some() && std::env::var_os("FORK_RUN_TRACE").is_some() {
+            eprintln!("fork_run: a fork given up before its copy was made");
+        }
+    }
     fn child_event(&self) -> BoxFuture<'static, i32> {
         let node = self.0.clone();
         Box::pin(async move {
@@ -347,6 +353,9 @@ fn run_sandbox(
         // the next poll), and this is a second copy of the parent.
         if node.child_id.load(Ordering::SeqCst) != 0 && workload.is_none() {
             node.stray.store(true, Ordering::SeqCst);
+            if std::env::var_os("FORK_RUN_TRACE").is_some() {
+                eprintln!("fork_run: a copy with no thread to be the child, ended");
+            }
             return Ok(0);
         }
         run.live.lock().unwrap().insert(node.member, node.clone());
@@ -417,6 +426,9 @@ fn run_sandbox(
                 // The guest gave the call up (a signal ended the thread
                 // that made it): there is nobody to be the child.
                 if done.is_canceled() {
+                    if std::env::var_os("FORK_RUN_TRACE").is_some() {
+                        eprintln!("fork_run: a fork whose call was dropped, not made");
+                    }
                     break 'fork;
                 }
                 let id = 20000 + run.next_id.fetch_add(1, Ordering::SeqCst) % 12000;
