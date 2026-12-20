@@ -3383,11 +3383,20 @@ impl AppSandbox {
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
-            if self
+            // A guest that asked to be entered again at once is not idle:
+            // a thread of it handed the vCPU over in the middle of its run
+            // (the kernel's time slice), and none may be waiting for a
+            // socket at all.
+            let due = self
                 .config
-                .net
-                .as_ref()
-                .is_some_and(|net| net.needs_async_wait())
+                .next_wakeup_at()
+                .is_some_and(|at| at <= std::time::Instant::now());
+            if !due
+                && self
+                    .config
+                    .net
+                    .as_ref()
+                    .is_some_and(|net| net.needs_async_wait())
             {
                 return Err(Error::Wait(std::io::Error::other(
                     "the kernel did not submit an asynchronous network wait",
