@@ -31,7 +31,7 @@ RUN set -eu; \
     stage /etc/passwd /etc/passwd; \
     stage /etc/group /etc/group
 
-FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS pwsh-arm64
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS pwsh-arm64
 
 ARG PWSH_VERSION=7.4.6
 # The release's own hashes.sha256 lists this checksum.
