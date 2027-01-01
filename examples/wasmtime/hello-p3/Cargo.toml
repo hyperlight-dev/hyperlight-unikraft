@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wasip3 = "0.10"
+wasip3 = "0.12"
 futures = "0.3"
 
 [workspace]
