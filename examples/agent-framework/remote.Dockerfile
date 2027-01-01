@@ -9,7 +9,7 @@
 #             examples/agent-framework/remote.py
 FROM hluk-python-shell-rootfs:latest AS base
 
-FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258 AS installer
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS installer
 COPY --from=base / /rootfs/
 # opentelemetry-api 1.46.0 changed get_logger(), and agent-framework-core
 # (through 1.26.0) fails at import with it: drop the pin once it is fixed there.
