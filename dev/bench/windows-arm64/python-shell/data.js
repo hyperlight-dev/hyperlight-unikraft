@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798687975732,
+  "lastUpdate": 1798774453279,
   "repoUrl": "https://github.com/hyperlight-dev/hyperlight-unikraft",
   "entries": {
     "python-shell benchmarks": [
@@ -16214,6 +16214,188 @@ window.BENCHMARK_DATA = {
           {
             "name": "rss/mount",
             "value": 21,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/stdlib",
+            "value": 22,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Dan Chiarlone",
+            "username": "danbugs",
+            "email": "danilochiarlone@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3e07e9a480001c86b745228770cecf8812777924",
+          "message": "Merge pull request #378 from hyperlight-dev/fix/dns-reply-test\n\ntests: read a DNS reply by its records, not from its end",
+          "timestamp": "2026-12-18T21:56:29Z",
+          "url": "https://github.com/hyperlight-dev/hyperlight-unikraft/commit/3e07e9a480001c86b745228770cecf8812777924"
+        },
+        "date": 1798774450929,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cold/compute",
+            "value": 2078.972,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/hello",
+            "value": 2002.632,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/mount",
+            "value": 1879.416,
+            "unit": "ms"
+          },
+          {
+            "name": "cold/stdlib",
+            "value": 1925.526,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/compute",
+            "value": 118.981,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/hello",
+            "value": 96.269,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/mount",
+            "value": 115.775,
+            "unit": "ms"
+          },
+          {
+            "name": "cold-snap/stdlib",
+            "value": 154.073,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/compute",
+            "value": 89.847,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/hello",
+            "value": 63.949,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/mount",
+            "value": 68.702,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-restore/stdlib",
+            "value": 104.018,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/compute",
+            "value": 20.497,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/hello",
+            "value": 19.924,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/mount",
+            "value": 22.408,
+            "unit": "ms"
+          },
+          {
+            "name": "restore-cost/stdlib",
+            "value": 20.295,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/compute",
+            "value": 2.968,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/hello",
+            "value": 0.533,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/mount",
+            "value": 3.892,
+            "unit": "ms"
+          },
+          {
+            "name": "warm-stateful/stdlib",
+            "value": 8.622,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/compute",
+            "value": 37.559,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/hello",
+            "value": 23.418,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/mount",
+            "value": 31.681,
+            "unit": "ms"
+          },
+          {
+            "name": "parallel-exec/stdlib",
+            "value": 44.808,
+            "unit": "ms"
+          },
+          {
+            "name": "snapshot-size/compute",
+            "value": 110.2,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/hello",
+            "value": 110.2,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/mount",
+            "value": 110.2,
+            "unit": "MiB"
+          },
+          {
+            "name": "snapshot-size/stdlib",
+            "value": 110.2,
+            "unit": "MiB"
+          },
+          {
+            "name": "rss/compute",
+            "value": 20,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/hello",
+            "value": 18,
+            "unit": "MB"
+          },
+          {
+            "name": "rss/mount",
+            "value": 20,
             "unit": "MB"
           },
           {
