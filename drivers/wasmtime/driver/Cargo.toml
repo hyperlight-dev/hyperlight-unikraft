@@ -19,7 +19,7 @@ wasmtime = { version = "51", default-features = false, features = [
     "addr2line", "demangle",
 ] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p3"] }
-wasmparser = "0.263"
+wasmparser = "0.264"
 wat = "1"
 serde_json = "1"
 rand_core = "0.10"
